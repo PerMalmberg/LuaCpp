@@ -293,62 +293,29 @@ class Lua final
         setup_global_protection_proxy();
     }
 
-    ~Lua() = default;
+    ~Lua()
+    {
+        state.reset();
+    }
 
-    // Explicit early teardown - see LIFETIME.md item 3 for the full rationale.
-    //
-    // Call this as the FIRST statement in the destructor of any class that
-    // embeds a Lua instance alongside other members that expose_func/
-    // expose_method closures capture by raw pointer/reference (rather than
-    // via the std::shared_ptr<Owner> overloads from item 1). A destructor's
-    // BODY always runs before any of its member subobjects are destroyed,
-    // regardless of declaration order, so calling close() there guarantees
-    // every sibling member is still fully alive when close() forces a GC
-    // cycle - unlike relying on ~Lua() running implicitly during automatic
-    // member teardown, whose safety would otherwise depend on getting every
-    // embedding class's member declaration order exactly right, forever.
-    //
-    // What it does:
-    //   1. Nils every global name registered via expose_func (does NOT
-    //      affect expose_method/expose_mutable_method entries, which live in
-    //      per-type metatables in the Lua registry rather than as globals -
-    //      those remain reachable for the lifetime of the Lua state).
-    //   2. Forces a full GC cycle (LUA_GCCOLLECT) so any Lua-side objects
-    //      with a script-set __gc metamethod that happens to reference a
-    //      registered closure are finalized NOW, while C++ state the
-    //      closures may reach into (via raw captures) is still alive.
-    //   3. Marks the instance closed; safe to call multiple times (a second
-    //      call is a cheap no-op).
-    //
-    // Calling close() does not prevent later use of this Lua instance - it
-    // only removes the specific globals that were registered so far and
-    // runs one GC pass. run_script/call/assign/expose_* remain usable
-    // afterward if desired.
+    // Permanently closes the state, running finalizers (even for reachable
+    // objects) before releasing the registered C++ callables. Call at the
+    // start of an embedding object's destructor when callbacks capture its
+    // members by reference. Repeated calls are harmless; VM operations after
+    // close or from its finalizers throw std::logic_error. See LIFETIME.md.
     void close()
     {
-        if(closed)
+        if(!state)
         {
             return;
         }
-
-        for(const auto& name : registered_global_names)
+        if(active_operations != 0)
         {
-            lua_pushnil(*this);
-            write_real_global(name.c_str());
-            protected_globals.erase(name);
+            throw std::logic_error("cannot close Lua during an active operation");
         }
-
-        // A single LUA_GCCOLLECT queues newly-unreachable objects with a
-        // __gc metamethod for finalization and also runs any finalizers
-        // already queued from a previous cycle. Running it twice ensures
-        // objects that only became unreachable in *this* cycle are also
-        // finalized before close() returns, rather than being deferred to
-        // whatever future GC activity happens to run next (possibly after
-        // the caller's other members have already started tearing down).
-        lua_gc(*this, LUA_GCCOLLECT, 0);
-        lua_gc(*this, LUA_GCCOLLECT, 0);
-
-        closed = true;
+        state.reset();
+        registered_funcs.clear();
+        protected_globals.clear();
     }
 
     Lua(const Lua&) = delete;
@@ -537,6 +504,7 @@ class Lua final
     // names to remove for their own use case.
     void sandbox_deny(const std::string& dotted_path)
     {
+        StackGuard guard(*this);
         const auto dot = dotted_path.find('.');
         if(dot == std::string::npos)
         {
@@ -835,7 +803,7 @@ class Lua final
     //   lua.run_script("local found = example_ns.find({element_name = 'Hardware'})");
     //
     // Like expose_func(), the resulting global (`module_name`) is protected
-    // against script-side overwrite by default, and is nil'd out by close().
+    // against script-side overwrite by default.
     // Re-calling expose_namespace() with the same module_name replaces the
     // whole table, exactly like re-registering a flat expose_func() global.
     //
@@ -898,10 +866,10 @@ class Lua final
     template <typename... Owners, typename... Entries>
     void expose_namespace(const char* module_name, std::tuple<std::shared_ptr<Owners>...> owners, Entries... entries)
     {
+        StackGuard guard(*this);
         lua_newtable(*this); // stack: [table]
         (register_module_entry(std::move(entries), owners), ...); // each leaves the table on top
         write_real_global(module_name); // pops table; bypasses protection - trusted C++ call
-        registered_global_names.emplace_back(module_name);
         protected_globals.insert(module_name); // protect it from script-side overwrite by default
     }
 
@@ -982,6 +950,7 @@ class Lua final
         static_assert(has_lua_fields<StructType>::value,
                       "expose_method: StructType must be registered with LUA_REGISTER_STRUCT");
 
+        StackGuard guard(*this);
         auto wrapper = make_method_wrapper<StructType, ReturnTypes...>(std::move(func), std::move(owners));
         std::shared_ptr<LuaFunc> fn(std::move(wrapper));
         registered_funcs.push_back(fn);
@@ -1071,6 +1040,7 @@ class Lua final
         static_assert(has_lua_fields<StructType>::value,
                       "expose_mutable_method: StructType must be registered with LUA_REGISTER_STRUCT");
 
+        StackGuard guard(*this);
         auto wrapper = make_mutable_method_wrapper<StructType, ReturnTypes...>(std::move(func), std::move(owners));
         std::shared_ptr<LuaFunc> fn(std::move(wrapper));
         registered_funcs.push_back(fn);
@@ -1085,15 +1055,18 @@ class Lua final
 
     struct StackGuard
     {
-        explicit StackGuard(Lua& owner) : L(owner), top(lua_gettop(L))
+        explicit StackGuard(Lua& owner) : owner(owner), L(owner), top(lua_gettop(L))
         {
+            ++owner.active_operations;
         }
 
         ~StackGuard()
         {
             lua_settop(L, top);
+            --owner.active_operations;
         }
 
+        Lua& owner;
         lua_State* L;
         int top;
     };
@@ -1562,11 +1535,11 @@ class Lua final
     // global named `name` - see push_weak_upvalue for the rationale.
     void register_global_func(const char* name, std::unique_ptr<LuaFunc> wrapper)
     {
+        StackGuard guard(*this);
         // Transfer ownership before touching the Lua stack so that an allocation
         // failure leaves Lua's state untouched.
         std::shared_ptr<LuaFunc> fn(std::move(wrapper));
         registered_funcs.push_back(fn);
-        registered_global_names.emplace_back(name);
 
         push_weak_upvalue(*this, fn);
         lua_pushcclosure(*this, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT);
@@ -1583,7 +1556,7 @@ class Lua final
     // shared_ptr owners is shared across all of a module's entries (copying a
     // shared_ptr is a cheap refcount bump). Unlike register_global_func(), the
     // resulting closure is never itself a Lua global, so it is not added to
-    // registered_global_names/protected_globals - only the module table as a
+    // protected_globals - only the module table as a
     // whole is (see expose_namespace()).
     template <typename... ReturnTypes, typename... Args, typename KeepAlive>
     void register_module_entry(LuaModuleFunc<std::tuple<ReturnTypes...>, std::tuple<Args...>> entry,
@@ -1723,6 +1696,10 @@ class Lua final
 
     operator lua_State*() const
     {
+        if(!state)
+        {
+            throw std::logic_error("Lua state is closed");
+        }
         return state.get();
     }
 
@@ -1736,23 +1713,14 @@ class Lua final
     // dereferencing freed memory.
     std::list<std::shared_ptr<LuaFunc>> registered_funcs;
 
-    // Names registered as Lua globals via expose_func/register_global_func -
-    // used by close() to nil them out. expose_method/expose_mutable_method
-    // entries are intentionally NOT tracked here; they live in per-type
-    // metatables in the Lua registry, not as globals - see close().
-    std::vector<std::string> registered_global_names;
-
     // Names that script-side writes are currently rejected for - see
     // protect_global/unprotect_global and setup_global_protection_proxy().
     // Every assign()/expose_func() registration inserts its name here
-    // automatically; entries are removed again by unprotect_global(),
-    // close() (for expose_func names), and sandbox_deny() (for a bare name
-    // it nils out).
+    // automatically; entries are removed again by unprotect_global() and
+    // sandbox_deny() (for a bare name it nils out).
     std::unordered_set<std::string> protected_globals;
 
-    // Set by close(); guards against redundant nil-ing/GC work if close() is
-    // called more than once. See close() for the full rationale.
-    bool closed = false;
+    int active_operations = 0;
 
     // Uses lua_newstate (not luaL_newstate) with limited_alloc as the custom
     // allocator and `this` as its userdata, so every allocation is tracked and
@@ -1782,7 +1750,7 @@ class Lua final
     // (protected_newindex) rejects writes to any name in protected_globals
     // and otherwise writes through to real_G. rawset is wrapped to enforce
     // the same rule while keeping the proxy empty. All C++-driven global
-    // writes (assign/register_global_func/close()/sandbox_deny) go through
+    // writes (assign/register_global_func/sandbox_deny) go through
     // write_real_global() instead of lua_setglobal(), bypassing the proxy
     // entirely - protection only ever blocks *script*-side writes, never
     // LuaCpp's own. rawget and next map reads from the proxy to real_G, while

@@ -530,7 +530,7 @@ TEST_CASE("expose_func: keep_alive() bundles multiple owners, all kept alive", "
 // close() - explicit early teardown (LIFETIME.md item 3)
 // ============================================================
 
-TEST_CASE("close(): nils registered globals", "[lifetime]")
+TEST_CASE("close(): rejects further VM operations", "[lifetime]")
 {
     Lua lua;
     lua.expose_func<int>("add", std::function<int(int, int)>([](int a, int b) { return a + b; }));
@@ -541,8 +541,9 @@ TEST_CASE("close(): nils registered globals", "[lifetime]")
 
     lua.close();
 
-    auto [ok2, err2] = lua.run_script("assert(add == nil)");
-    REQUIRE(ok2);
+    REQUIRE_THROWS_WITH(lua.run_script("return 1"), "Lua state is closed");
+    REQUIRE_THROWS_WITH(lua.call<int>("add", 1, 2), "Lua state is closed");
+    REQUIRE_THROWS_WITH(lua.assign("n", 1), "Lua state is closed");
 }
 
 TEST_CASE("close(): is idempotent", "[lifetime]")
@@ -554,44 +555,38 @@ TEST_CASE("close(): is idempotent", "[lifetime]")
     SUCCEED();
 }
 
-TEST_CASE("close(): forces a GC cycle that runs script-set __gc metamethods while C++ state is still alive",
-          "[lifetime]")
+TEST_CASE("close(): runs reachable finalizers before returning", "[lifetime]")
 {
-    // Simulates the scenario from LIFETIME.md item 3: a registered closure
-    // captures a raw reference to a C++ object (`value` here plays the role
-    // of a sibling member in an embedding class). A Lua script attaches that
-    // closure as a __gc metamethod on a table it then drops. Calling close()
-    // forces the GC to finalize that table - and therefore invoke the
-    // closure - immediately, while `value` is still fully alive, rather than
-    // leaving the timing to whatever GC activity happens to run later.
     int value = 42;
-    bool called = false;
+    int calls = 0;
     int observed = -1;
 
+    {
+        Lua lua;
+        lua.expose_func("on_finalize", std::function<void()>(
+                                       [&]()
+                                       {
+                                           ++calls;
+                                           observed = value;
+                                       }));
+        REQUIRE(std::get<0>(lua.run_script("held = setmetatable({}, {__gc = function() on_finalize() end})")));
+        REQUIRE(calls == 0);
+        lua.close();
+
+        REQUIRE(calls == 1);
+        REQUIRE(observed == 42);
+    }
+    REQUIRE(calls == 1);
+}
+
+TEST_CASE("close(): cannot destroy a state from an active callback", "[lifetime]")
+{
     Lua lua;
-    lua.expose_func("on_finalize", std::function<void()>(
-                                   [&]()
-                                   {
-                                       called = true;
-                                       observed = value;
-                                   }));
-
-    auto [ok, err] = lua.run_script(R"(
-		local fn = on_finalize -- capture the closure value itself as an upvalue,
-		                       -- not by looking up the global name again later -
-		                       -- close() nils the global before running the GC.
-		local t = {}
-		setmetatable(t, {__gc = function() fn() end})
-		t = nil
-	)");
-    REQUIRE(ok);
-
-    REQUIRE_FALSE(called); // nothing guarantees the GC has run yet
-
-    lua.close();
-
-    REQUIRE(called);
-    REQUIRE(observed == 42);
+    lua.expose_func("attempt_close", std::function<void()>([&] { lua.close(); }));
+    auto [ok, err] = lua.run_script("attempt_close()");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("cannot close Lua during an active operation"));
+    REQUIRE(std::get<0>(lua.run_script("return 1")));
 }
 
 // ============================================================
@@ -2292,16 +2287,15 @@ TEST_CASE("expose_namespace: the module table is protected against script-side o
     REQUIRE(err.find("protected global") != std::string::npos);
 }
 
-TEST_CASE("expose_namespace: close() nils the module global like any other expose_func registration",
-          "[struct][xml][expose_namespace]")
+TEST_CASE("expose_namespace: close() releases registered owners", "[expose_namespace][lifetime]")
 {
     Lua lua;
-    lua.expose_namespace("example_ns", lua_module_func<>("append", std::function<void(std::vector<XmlNode>)>(
-                                                                   [](std::vector<XmlNode>) {})));
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = owner;
+    lua.expose_namespace("example_ns", std::move(owner), lua_module_func<>("noop", std::function<void()>([] {})));
+    REQUIRE_FALSE(weak.expired());
     lua.close();
-
-    auto [ok, err] = lua.run_script("assert(example_ns == nil)");
-    REQUIRE(ok);
+    REQUIRE(weak.expired());
 }
 
 TEST_CASE("expose_namespace: shared_ptr owner keeps referenced object alive for all entries",
@@ -4552,16 +4546,6 @@ TEST_CASE("read-only globals: protection is reported via error logging", "[read-
     REQUIRE(logged.size() == 2);
     REQUIRE(logged[0].find("protected global") != std::string::npos);
     REQUIRE(logged[1].find("protected global") != std::string::npos);
-}
-
-TEST_CASE("read-only globals: close() un-protects and nils expose_func-registered globals", "[read-only-globals]")
-{
-    Lua lua;
-    lua.expose_func<int>("add", std::function<int(int, int)>([](int a, int b) { return a + b; }));
-    lua.close();
-
-    auto [ok, err] = lua.run_script("add = 5"); // no longer protected - safe to overwrite post-close
-    REQUIRE(ok);
 }
 
 TEST_CASE("read-only globals: sandbox_deny on a bare name un-protects and nils it", "[read-only-globals]")

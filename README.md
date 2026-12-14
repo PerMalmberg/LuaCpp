@@ -329,6 +329,14 @@ discards the extras.
 Lua errors while preparing the arguments or reading results are reported the
 same way as errors from the called function.
 
+### close
+
+`lua.close()` permanently destroys the Lua state and runs finalizers before
+releasing registered C++ callables. You can call it more than once, but cannot
+close the state from an active script or host callback. Subsequent VM operations
+throw `std::logic_error`; construct a new `Lua` instance to continue. See
+[Lifetime Management](LIFETIME.md) for early teardown of embedded instances.
+
 ---
 
 ### Struct Binding
@@ -743,7 +751,7 @@ criteria such as an `id` should be passed as strings from Lua, the same
 convention already used for XML attributes.
 
 Like `expose_func`, the resulting module global is protected against
-script-side overwrite by default, and is nil'd out by `close()`. Re-calling
+script-side overwrite by default. Re-calling
 `expose_namespace()` with the same module name replaces the whole table.
 
 If any entry's callable captures a reference to a shorter-lived object,

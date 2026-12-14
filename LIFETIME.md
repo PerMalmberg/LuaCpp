@@ -3,9 +3,6 @@
 Documents known lifetime risks in LuaCpp and how each is mitigated in the
 current implementation.
 
-`registered_funcs` is a `std::list` (not `std::vector`), so raw upvalue
-pointers into its elements stay stable even as new entries are added.
-
 ---
 
 ## 1. Lambda captures with references in `expose_func` / `expose_method`
@@ -72,11 +69,9 @@ This turns what would otherwise be silent UB (dereferencing a freed
 released down to zero strong references while a closure referencing it is
 still reachable from Lua. Today, `registered_funcs` (owned by the `Lua`
 instance) is the sole permanent strong owner and nothing currently erases
-entries from it before the `Lua` instance's own destruction, so this path
-is currently unreachable through the public API alone - it is
-forward-looking infrastructure for a future `unregister`/`close()` API (see
-item 3) or for coroutine misuse (see item 5), at which point stale calls
-will fail loudly instead of crashing.
+entries from it while the Lua state is alive, so this path is currently
+unreachable through the public API. Explicit teardown destroys the Lua
+state before releasing the callables.
 
 Lua is compiled as C++ *without* `LUA_USE_LONGJMP`, so `lua_error()`
 propagates via a genuine C++ exception (`throw(lua_longjmp*)` in `ldo.c`)
@@ -99,17 +94,10 @@ and calls `__gc` metamethods on all live objects. If any metamethod calls
 back into a C++ `expose_func` closure whose captured objects are already
 partially destroyed (e.g., during a parent object's destructor), UB occurs.
 
-**Mitigation:** `Lua::close()`:
-
-1. Nils every global registered via `expose_func` (tracked in a
-   `registered_global_names` member; `expose_method`/`expose_mutable_method`
-   entries are unaffected since they live in per-type metatables in the Lua
-   registry, not as globals).
-2. Forces a full GC cycle (`lua_gc(L, LUA_GCCOLLECT, 0)`, called twice: the
-   first pass queues newly-unreachable finalizable objects, the second
-   guarantees their `__gc` metamethods actually run before `close()`
-   returns, instead of being deferred to whatever GC activity happens next).
-3. Sets a `closed` flag so a repeated call is a cheap no-op.
+**Mitigation:** `Lua::close()` destroys the Lua state immediately. Lua runs
+finalizers for reachable and unreachable objects during teardown. Registered
+C++ callables and their shared owners are released afterward. Repeated calls
+are harmless, but VM operations after closure throw `std::logic_error`.
 
 Callers embedding a `Lua` instance alongside other members that
 `expose_func`/`expose_method` closures capture by raw pointer/reference
@@ -131,12 +119,9 @@ member teardown would only be safe if every member the closures reach into
 happens to be declared after `lua` (fragile, and easy to silently get wrong
 later when someone reorders or adds a member).
 
-See the `[lifetime]`-tagged `close()` tests in `test.cpp`, including one
-that reproduces the exact hazard: a Lua script attaches a registered
-closure as a `__gc` metamethod on a table it then drops, and the test
-confirms the closure only fires (and observes still-valid captured state)
-once `close()` is called, not merely as a side effect of registration or
-`run_script`.
+See the `[lifetime]`-tagged `close()` tests in `test.cpp`, including the
+test that keeps a finalizable table reachable and verifies that the finalizer
+runs once, during `close()` rather than during subsequent destruction.
 
 ---
 
@@ -229,9 +214,6 @@ lua.run_script("coroutine.resume(co)"); // UB: calls into a destroyed `sensor`
   dormant/forward-looking - it does **not** protect against a captured raw
   reference to some *other* object (like `sensor` above) going stale, which
   is the scenario that actually matters for coroutines.
-- `close()` nils out `expose_func`-registered globals and forces a GC
-  cycle, but it does not proactively find and invalidate coroutines
-  holding references to those closures elsewhere (e.g. stored under a
-  different, non-tracked global or as an upvalue) - such a coroutine could
-  still resume and call the closure after `close()` if it remains reachable
-  from some other root and survives the forced GC pass.
+- `close()` destroys the entire Lua state, so no coroutine can resume after
+  it returns. This does not protect raw captures that become invalid before
+  the call to `close()`.
