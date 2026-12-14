@@ -1037,12 +1037,18 @@ lua.clear_recursion_depth_cap();
 
 Once the Lua call-stack depth exceeds `max_depth`, the next call raises a
 catchable Lua error instead of recursing further - prevents a C stack
-overflow via deep (mutual) recursion.
+overflow via deep (mutual) recursion. Lua tail calls reuse the current frame,
+so they do not accumulate depth.
 
 ```cpp
 lua.set_recursion_depth_cap(50);
-lua.run_script("function f(n) return f(n+1) end");
-auto [ok, err] = lua.call<int>("f", 0);
+lua.run_script(R"(
+    function f(n)
+        if n == 0 then return 0 end
+        return 1 + f(n - 1)
+    end
+)");
+auto [ok, err, result] = lua.call<int>("f", 100);
 // ok == false, err contains "recursion depth limit exceeded"
 ```
 
