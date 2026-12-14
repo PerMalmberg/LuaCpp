@@ -56,7 +56,7 @@ TEST_CASE("fixed Lua result counts respect the VM boundary", "[call][stack]")
 TEST_CASE("call stack capacity: nested values round-trip through an exposed function", "[call][stack]")
 {
     constexpr int depth = 24;
-    if(LUACPP_MAX_TABLE_READ_DEPTH < 2 * (depth + 1))
+    if constexpr(LUACPP_MAX_TABLE_READ_DEPTH < 2 * (depth + 1))
     {
         SKIP("configured table depth is too low for the stack capacity fixture");
     }
@@ -86,7 +86,7 @@ TEST_CASE("call stack capacity: nested values round-trip through an exposed func
 
 TEST_CASE("table conversion rejects cycles but accepts shared subtrees", "[call][stack]")
 {
-    if(LUACPP_MAX_TABLE_READ_DEPTH < 4)
+    if constexpr(LUACPP_MAX_TABLE_READ_DEPTH < 4)
     {
         SKIP("configured table depth is too low for the shared subtree fixture");
     }
@@ -125,7 +125,7 @@ TEST_CASE("table conversion rejects cycles but accepts shared subtrees", "[call]
 TEST_CASE("table conversion enforces the maximum depth", "[call][stack]")
 {
     constexpr int limit = LUACPP_MAX_TABLE_READ_DEPTH;
-    if(limit > 128)
+    if constexpr(limit > 128)
     {
         SKIP("configured table depth exceeds the test's native stack budget");
     }
