@@ -41,6 +41,7 @@ and from Lua scripts with automatic type checking and clear error messages.
 ## Requirements
 
 - C++17 or later
+- CMake 4.4 or later when building from source with CMake
 - Lua 5.5 (fetched automatically by the CMake build)
 
 ## Building
@@ -51,8 +52,10 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-Lua 5.5.0 is downloaded and compiled automatically via `FetchContent`; no
-system Lua installation is required.
+By default, CMake downloads Lua 5.5.1 via `FetchContent` and compiles it.
+To skip the download, set [`LUACPP_LUA_SOURCE_DIR` or `LUACPP_LUA_ARCHIVE`](#use-local-lua-sources)
+to use an extracted source tree or a local `.tar.gz` archive, respectively.
+No system Lua installation is required.
 
 Building this repository standalone produces three targets:
 
@@ -75,6 +78,9 @@ by default, avoiding target-name collisions and unnecessary dependencies.
 | `LUACPP_BUILD_TESTS` | `ON` when top-level, else `OFF` | Fetch Catch2 and build/register the `luacpp_tests` test suite. |
 | `LUACPP_ENABLE_ASAN` | `ON` when top-level, else `OFF` | Enable AddressSanitizer for `luacpp_tests` (non-MSVC only). |
 | `LUACPP_ENABLE_API_CHECKS` | `OFF` | Enable Lua C API assertions, including in Release builds. |
+| `LUACPP_INSTALL` | `ON` when top-level, else `OFF` | Install the library, headers, and CMake package. |
+| `LUACPP_LUA_SOURCE_DIR` | Unset | Use an extracted Lua 5.5.1 source tree instead of downloading it. |
+| `LUACPP_LUA_ARCHIVE` | Unset | Extract Lua 5.5.1 from a local `.tar.gz` instead of downloading it. |
 | `LUACPP_MAX_TABLE_READ_DEPTH` | `64` | Maximum table depth for Lua-to-C++ conversion; set with `-DLUACPP_MAX_TABLE_READ_DEPTH=<positive integer>`. |
 
 ## Using LuaCpp in Your Own Project
@@ -111,6 +117,45 @@ your own project won't collide with anything LuaCpp defines internally
 `lua_static` target in your project is not reused; `LuaCpp::LuaCpp` links
 LuaCpp's own bridge-enabled Lua build.
 
+### Use local Lua sources
+
+By default LuaCpp downloads the official Lua 5.5.1 archive. To skip that
+download, choose one of these options:
+
+```sh
+cmake -S . -B build -DLUACPP_LUA_SOURCE_DIR=/path/to/lua-5.5.1
+cmake -S . -B build -DLUACPP_LUA_ARCHIVE=/path/to/lua-5.5.1.tar.gz
+```
+
+The source directory can be the extracted tree or the directory containing
+`lua.h` and the Lua `.c` files. If switching options in an existing build,
+clear the old one with `-U LUACPP_LUA_SOURCE_DIR` or `-U LUACPP_LUA_ARCHIVE`.
+The standard `FETCHCONTENT_SOURCE_DIR_LUACPP_LUA` override still works on its
+own. For a fully offline standalone build, also disable tests with
+`-DLUACPP_BUILD_TESTS=OFF` or supply a local Catch2 source tree.
+
+### Install and use with `find_package`
+
+```sh
+cmake -S /path/to/LuaCpp -B build -DCMAKE_BUILD_TYPE=Release \
+  -DLUACPP_BUILD_EXAMPLES=OFF -DLUACPP_BUILD_TESTS=OFF
+cmake --build build --config Release
+cmake --install build --config Release --prefix /path/to/prefix
+```
+
+In the consuming project's `CMakeLists.txt`:
+
+```cmake
+find_package(LuaCpp CONFIG REQUIRED)
+target_link_libraries(your_target PRIVATE LuaCpp::LuaCpp)
+```
+
+If the package is outside CMake's default search paths, configure the
+consumer with `-DCMAKE_PREFIX_PATH=/path/to/prefix`. The installed package
+includes the Lua archive and public headers; it needs neither a separate
+Lua installation nor network access. If LuaCpp is added as a subproject,
+set `LUACPP_INSTALL=ON` to include it in the parent's install.
+
 ### Manual / Non-CMake Integration
 
 If you can't use the CMake target above (a different build system, an IDE
@@ -125,7 +170,7 @@ to trace back to the build configuration. Checklist:
 1. **C++17 or later.** Required by `Lua.hpp` itself (`std::string_view`,
    structured bindings, `if constexpr`, fold expressions, etc.).
 
-2. **Use Lua 5.5.0 sources**, and compile **every** `.c` file (except `lua.c`
+2. **Use Lua 5.5.1 sources**, and compile **every** `.c` file (except `lua.c`
    and `luac.c`, which define their own `main()`/REPL and are not needed) as
    **C++, not C**. Lua's own error-propagation mechanism (`ldo.c`) detects
    `__cplusplus` at compile time and switches from `setjmp`/`longjmp` to

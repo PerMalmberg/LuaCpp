@@ -322,7 +322,7 @@ owners) - see the memory-tool file for full details of each step.
 ## Key recurring facts about this project
 
 - Repo: C:\code\LuaCpp (also /home/permal/code/LuaCpp in another env).
-- Lua 5.5.0 compiled as C++ (single unity wrapper TU, extern "C" wrapped),
+- Lua 5.5.1 compiled as C++ (single unity wrapper TU, extern "C" wrapped),
   NOT using LUA_USE_LONGJMP - Lua's own native C++ exception handling is
   used at the lua_pcall boundary instead, which correctly unwinds
   destructors. MSVC needs /EHa (not default /EHsc) applied as a PUBLIC

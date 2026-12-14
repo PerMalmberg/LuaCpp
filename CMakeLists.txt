@@ -1,4 +1,10 @@
-cmake_minimum_required(VERSION 4.0)
+cmake_minimum_required(VERSION 4.4)
+
+# The first inclusion owns the build options and all LuaCpp targets.
+if(TARGET LuaCpp::LuaCpp)
+  return()
+endif()
+
 project(LuaCpp CXX)
 
 # ---------------------------------------------------------------------------
@@ -12,16 +18,13 @@ project(LuaCpp CXX)
 # our own tests or sample executable inside someone else's build, and no
 # target-name collisions (a parent project is quite likely to already have
 # targets literally named "main" or "tests").
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  set(LUACPP_IS_TOP_LEVEL ON)
-else()
-  set(LUACPP_IS_TOP_LEVEL OFF)
-endif()
-
-option(LUACPP_BUILD_EXAMPLES "Build LuaCpp's sample executable" ${LUACPP_IS_TOP_LEVEL})
-option(LUACPP_BUILD_TESTS "Build and register LuaCpp's own Catch2 test suite" ${LUACPP_IS_TOP_LEVEL})
-option(LUACPP_ENABLE_ASAN "Enable AddressSanitizer for LuaCpp's test suite (non-MSVC only)" ${LUACPP_IS_TOP_LEVEL})
+option(LUACPP_BUILD_EXAMPLES "Build LuaCpp's sample executable" ${PROJECT_IS_TOP_LEVEL})
+option(LUACPP_BUILD_TESTS "Build and register LuaCpp's own Catch2 test suite" ${PROJECT_IS_TOP_LEVEL})
+option(LUACPP_ENABLE_ASAN "Enable AddressSanitizer for LuaCpp's test suite (non-MSVC only)" ${PROJECT_IS_TOP_LEVEL})
 option(LUACPP_ENABLE_API_CHECKS "Enable Lua C API assertions, including in Release builds" OFF)
+option(LUACPP_INSTALL "Install LuaCpp and its CMake package" ${PROJECT_IS_TOP_LEVEL})
+set(LUACPP_LUA_SOURCE_DIR "" CACHE PATH "Local Lua 5.5.1 source tree (instead of downloading Lua)")
+set(LUACPP_LUA_ARCHIVE "" CACHE FILEPATH "Local Lua 5.5.1 tar.gz archive (instead of downloading Lua)")
 set(LUACPP_MAX_TABLE_READ_DEPTH 64 CACHE STRING "Maximum Lua table nesting depth when converting to C++")
 if(NOT LUACPP_MAX_TABLE_READ_DEPTH MATCHES "^[1-9][0-9]*$" OR LUACPP_MAX_TABLE_READ_DEPTH GREATER 2147483647)
   message(FATAL_ERROR "LUACPP_MAX_TABLE_READ_DEPTH must be a decimal integer from 1 to 2147483647")
@@ -36,49 +39,76 @@ endif()
 # it (see target_compile_features below), so it's still enforced for anyone
 # actually linking against LuaCpp without affecting unrelated parts of a
 # parent build.
-if(LUACPP_IS_TOP_LEVEL)
+if(PROJECT_IS_TOP_LEVEL)
   set(CMAKE_CXX_STANDARD 17)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
 
 # ---------------------------------------------------------------------------
-# Fetch Lua 5.5.0 sources
+# Fetch Lua 5.5.1 sources
 # ---------------------------------------------------------------------------
 include(FetchContent)
 
-# Use a LuaCpp-specific target: a parent's lua_static may not include our
-# bridge or be built as C++. Guard the definition so if LuaCpp is included
-# more than once in the same build (a "diamond dependency" - e.g. two
-# different third-party libraries both pull in LuaCpp via FetchContent),
-# the second inclusion is a harmless no-op instead of a duplicate-target
-# error.
-if(NOT TARGET luacpp_lua_static)
+block(SCOPE_FOR VARIABLES PROPAGATE luacpp_lua_SOURCE_DIR LUA_SRC_DIR LUA_PUBLIC_HEADERS)
+  if(LUACPP_LUA_SOURCE_DIR AND LUACPP_LUA_ARCHIVE)
+    message(FATAL_ERROR "Set only one of LUACPP_LUA_SOURCE_DIR and LUACPP_LUA_ARCHIVE.")
+  endif()
+  if((LUACPP_LUA_SOURCE_DIR OR LUACPP_LUA_ARCHIVE) AND FETCHCONTENT_SOURCE_DIR_LUACPP_LUA)
+    message(FATAL_ERROR "Unset FETCHCONTENT_SOURCE_DIR_LUACPP_LUA when using LUACPP_LUA_SOURCE_DIR or LUACPP_LUA_ARCHIVE.")
+  endif()
 
-  FetchContent_Declare(
-    lua
-    URL https://www.lua.org/ftp/lua-5.5.0.tar.gz
-)
+  if(LUACPP_LUA_SOURCE_DIR)
+    cmake_path(ABSOLUTE_PATH LUACPP_LUA_SOURCE_DIR NORMALIZE OUTPUT_VARIABLE luacpp_lua_SOURCE_DIR)
+    if(NOT IS_DIRECTORY "${luacpp_lua_SOURCE_DIR}")
+      message(FATAL_ERROR "LUACPP_LUA_SOURCE_DIR is not a directory: '${luacpp_lua_SOURCE_DIR}'.")
+    endif()
+  else()
+    set(_lua_url "https://www.lua.org/ftp/lua-5.5.1.tar.gz")
+    set(_lua_sha256 "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce")
+    if(LUACPP_LUA_ARCHIVE)
+      cmake_path(ABSOLUTE_PATH LUACPP_LUA_ARCHIVE NORMALIZE OUTPUT_VARIABLE _lua_url)
+      if(NOT EXISTS "${_lua_url}" OR IS_DIRECTORY "${_lua_url}")
+        message(FATAL_ERROR "LUACPP_LUA_ARCHIVE is not a file: '${_lua_url}'.")
+      endif()
+      file(SHA256 "${_lua_url}" _lua_sha256)
+    endif()
 
-  # Populate (download + extract) without calling add_subdirectory –
-  # Lua ships no CMakeLists.txt, so we build it ourselves below.
-  FetchContent_GetProperties(lua)
-  if(NOT lua_POPULATED)
-    FetchContent_MakeAvailable(lua)
+    FetchContent_Declare(
+      luacpp_lua
+      URL "${_lua_url}"
+      URL_HASH "SHA256=${_lua_sha256}"
+    )
+    FetchContent_MakeAvailable(luacpp_lua)
   endif()
 
   # ---------------------------------------------------------------------------
   # Lua static library
   # ---------------------------------------------------------------------------
-  set(LUA_SRC_DIR ${lua_SOURCE_DIR}/src)
+  set(LUA_SRC_DIR "${luacpp_lua_SOURCE_DIR}/src")
+  if(EXISTS "${luacpp_lua_SOURCE_DIR}/lua.h")
+    set(LUA_SRC_DIR "${luacpp_lua_SOURCE_DIR}")
+  endif()
+  set(LUA_PUBLIC_HEADERS lua.h luaconf.h lauxlib.h lualib.h)
+  set(LUA_SOURCES
+    lapi.c lauxlib.c lbaselib.c lcode.c lcorolib.c lctype.c ldblib.c ldebug.c
+    ldo.c ldump.c lfunc.c lgc.c linit.c liolib.c llex.c lmathlib.c lmem.c
+    loadlib.c lobject.c lopcodes.c loslib.c lparser.c lstate.c lstring.c
+    lstrlib.c ltable.c ltablib.c ltm.c lundump.c lutf8lib.c lvm.c lzio.c
+  )
+  foreach(_file IN LISTS LUA_PUBLIC_HEADERS LUA_SOURCES)
+    if(NOT EXISTS "${LUA_SRC_DIR}/${_file}")
+      message(FATAL_ERROR "LuaCpp requires Lua 5.5.1 sources: missing '${LUA_SRC_DIR}/${_file}'. Check your Lua source or archive override.")
+    endif()
+  endforeach()
+  file(STRINGS "${LUA_SRC_DIR}/lua.h" _lua_version REGEX "^#define LUA_VERSION_(MAJOR|MINOR|RELEASE)_N[ \t]+[0-9]+$")
+  if(NOT _lua_version MATCHES "MAJOR_N[ \t]+5;" OR NOT _lua_version MATCHES "MINOR_N[ \t]+5;" OR
+     NOT _lua_version MATCHES "RELEASE_N[ \t]+1$")
+    message(FATAL_ERROR "LuaCpp requires Lua 5.5.1 sources: unexpected version in '${LUA_SRC_DIR}/lua.h'. Check your Lua source or archive override.")
+  endif()
 
-  file(GLOB LUA_SOURCES "${LUA_SRC_DIR}/*.c")
-
-  # Exclude the standalone interpreter and compiler – they define their own main()
-  list(REMOVE_ITEM LUA_SOURCES
-    "${LUA_SRC_DIR}/lua.c"
-    "${LUA_SRC_DIR}/luac.c"
-)
+  list(TRANSFORM LUA_PUBLIC_HEADERS PREPEND "${LUA_SRC_DIR}/")
+  list(TRANSFORM LUA_SOURCES PREPEND "${LUA_SRC_DIR}/")
 
   # Compile Lua as C++ while keeping the public API's C linkage.
   #
@@ -94,8 +124,7 @@ if(NOT TARGET luacpp_lua_static)
   # approach builds and passes all tests reliably on Windows, Linux and
   # macOS (Windows correctness depends on the /EHa flag applied to
   # luacpp_lua_static below), and is kept for its simplicity.
-  set(LUA_CXX_WRAPPER_DIR "${CMAKE_BINARY_DIR}/generated/lua_cxx")
-  file(MAKE_DIRECTORY ${LUA_CXX_WRAPPER_DIR})
+  set(LUA_CXX_WRAPPER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_cxx")
 
   set(_wrapper "${LUA_CXX_WRAPPER_DIR}/lua_cxx_unity.cpp")
   set(_wrapper_content "// Auto-generated: compiles all Lua .c sources as one C++ TU with C linkage.\n")
@@ -107,12 +136,12 @@ if(NOT TARGET luacpp_lua_static)
     string(APPEND _wrapper_content "#include \"${_lua_src}\"\n")
   endforeach()
   string(APPEND _wrapper_content "}\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/LuaInternals.inc\"\n")
-  file(WRITE "${_wrapper}" "${_wrapper_content}")
+  file(CONFIGURE OUTPUT "${_wrapper}" CONTENT "${_wrapper_content}" @ONLY)
 
   add_library(luacpp_lua_static STATIC "${_wrapper}")
-  set_source_files_properties("${_wrapper}" PROPERTIES LANGUAGE CXX)
+  set_target_properties(luacpp_lua_static PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME Lua)
 
-  target_include_directories(luacpp_lua_static PUBLIC ${LUA_SRC_DIR})
+  target_include_directories(luacpp_lua_static PUBLIC "$<BUILD_INTERFACE:${LUA_SRC_DIR}>")
   target_compile_features(luacpp_lua_static PUBLIC cxx_std_17)
 
   # Lua's ldo.c auto-selects its error-propagation mechanism based on whether
@@ -175,7 +204,7 @@ if(NOT TARGET luacpp_lua_static)
     target_link_libraries(luacpp_lua_static PUBLIC m dl)
   endif()
 
-endif() # NOT TARGET luacpp_lua_static
+endblock()
 
 # ---------------------------------------------------------------------------
 # LuaCpp: the target consumers should actually link against.
@@ -186,12 +215,33 @@ endif() # NOT TARGET luacpp_lua_static
 # (and, transitively via luacpp_lua_static, the /EHa usage requirement on MSVC)
 # into a single target consumers can depend on with one line:
 #   target_link_libraries(your_target PRIVATE LuaCpp::LuaCpp)
-if(NOT TARGET LuaCpp)
-  add_library(LuaCpp INTERFACE)
-  target_link_libraries(LuaCpp INTERFACE luacpp_lua_static)
-  target_include_directories(LuaCpp INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_compile_definitions(LuaCpp INTERFACE LUACPP_MAX_TABLE_READ_DEPTH=${LUACPP_MAX_TABLE_READ_DEPTH})
-  add_library(LuaCpp::LuaCpp ALIAS LuaCpp)
+add_library(luacpp_interface INTERFACE)
+set_target_properties(luacpp_interface PROPERTIES EXPORT_NAME LuaCpp)
+target_link_libraries(luacpp_interface INTERFACE luacpp_lua_static)
+target_include_directories(luacpp_interface INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
+target_compile_definitions(luacpp_interface INTERFACE LUACPP_MAX_TABLE_READ_DEPTH=${LUACPP_MAX_TABLE_READ_DEPTH})
+add_library(LuaCpp::LuaCpp ALIAS luacpp_interface)
+
+if(LUACPP_INSTALL)
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+
+  set(LUACPP_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/LuaCpp")
+  set(LUACPP_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}/LuaCpp")
+  target_include_directories(luacpp_interface INTERFACE "$<INSTALL_INTERFACE:${LUACPP_INSTALL_INCLUDEDIR}>")
+  target_include_directories(luacpp_lua_static INTERFACE "$<INSTALL_INTERFACE:${LUACPP_INSTALL_INCLUDEDIR}/lua>")
+
+  install(TARGETS luacpp_interface luacpp_lua_static EXPORT LuaCppTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  install(FILES src/Lua.hpp src/LuaLimits.hpp DESTINATION "${LUACPP_INSTALL_INCLUDEDIR}")
+  install(FILES ${LUA_PUBLIC_HEADERS} DESTINATION "${LUACPP_INSTALL_INCLUDEDIR}/lua")
+  install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/LuaCpp")
+  install(EXPORT LuaCppTargets NAMESPACE LuaCpp:: DESTINATION "${LUACPP_INSTALL_CMAKEDIR}")
+
+  configure_package_config_file(cmake/LuaCppConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/LuaCppConfig.cmake"
+    INSTALL_DESTINATION "${LUACPP_INSTALL_CMAKEDIR}")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LuaCppConfig.cmake" DESTINATION "${LUACPP_INSTALL_CMAKEDIR}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -261,20 +311,47 @@ if(LUACPP_BUILD_TESTS)
   enable_testing()
   catch_discover_tests(luacpp_tests)
 
-  if(LUACPP_IS_TOP_LEVEL)
-    add_test(NAME luacpp_consumer_target_collision
-      COMMAND "${CMAKE_CTEST_COMMAND}"
-        --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake-consumer" "${CMAKE_CURRENT_BINARY_DIR}/cmake-consumer"
-        --build-generator "${CMAKE_GENERATOR}"
-        --build-generator-platform "${CMAKE_GENERATOR_PLATFORM}"
-        --build-generator-toolset "${CMAKE_GENERATOR_TOOLSET}"
-        --build-config "$<CONFIG>"
-        --build-target luacpp_consumer
-        --build-noclean
-        --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DFETCHCONTENT_SOURCE_DIR_LUA=${lua_SOURCE_DIR}"
-        --test-command "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_CURRENT_BINARY_DIR}/cmake-consumer"
-          -C "$<CONFIG>" --output-on-failure
+  if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CROSSCOMPILING)
+    function(luacpp_add_consumer_test name)
+      set(_build "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+      add_test(NAME "${name}"
+        COMMAND "${CMAKE_CTEST_COMMAND}"
+          --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake-consumer" "${_build}"
+          --build-generator "${CMAKE_GENERATOR}"
+          --build-generator-platform "${CMAKE_GENERATOR_PLATFORM}"
+          --build-generator-toolset "${CMAKE_GENERATOR_TOOLSET}"
+          --build-config "$<CONFIG>"
+          --build-target luacpp_consumer
+          --build-noclean
+          --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" ${ARGN}
+          --test-command "${CMAKE_CTEST_COMMAND}" --test-dir "${_build}" -C "$<CONFIG>" --output-on-failure
+      )
+    endfunction()
+
+    luacpp_add_consumer_test(luacpp_source_consumer
+      "-DLUACPP_LUA_SOURCE_DIR=${luacpp_lua_SOURCE_DIR}"
     )
+    set(_archive "${CMAKE_CURRENT_BINARY_DIR}/luacpp-lua-source.tar.gz")
+    file(GLOB _lua_archive_files RELATIVE "${LUA_SRC_DIR}" "${LUA_SRC_DIR}/*.c" "${LUA_SRC_DIR}/*.h")
+    add_test(NAME luacpp_create_lua_archive
+      COMMAND "${CMAKE_COMMAND}" -E tar czf "${_archive}" --format=gnutar ${_lua_archive_files}
+      WORKING_DIRECTORY "${LUA_SRC_DIR}"
+    )
+    luacpp_add_consumer_test(luacpp_archive_consumer "-DLUACPP_LUA_ARCHIVE=${_archive}")
+    set_tests_properties(luacpp_create_lua_archive PROPERTIES FIXTURES_SETUP luacpp_lua_archive)
+    set_tests_properties(luacpp_archive_consumer PROPERTIES FIXTURES_REQUIRED luacpp_lua_archive)
+    if(LUACPP_INSTALL)
+      set(_package_prefix "${CMAKE_CURRENT_BINARY_DIR}/luacpp-package-prefix")
+      add_test(NAME luacpp_install_package
+        COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_CURRENT_BINARY_DIR}" --prefix "${_package_prefix}"
+          --config "$<CONFIG>"
+      )
+      luacpp_add_consumer_test(luacpp_installed_consumer
+        "-DLUACPP_CONSUMER_USE_PACKAGE=ON" "-DCMAKE_PREFIX_PATH=${_package_prefix}"
+      )
+      set_tests_properties(luacpp_install_package PROPERTIES FIXTURES_SETUP luacpp_package)
+      set_tests_properties(luacpp_installed_consumer PROPERTIES FIXTURES_REQUIRED luacpp_package)
+    endif()
   endif()
 
 endif() # LUACPP_BUILD_TESTS

@@ -25,6 +25,8 @@ jobs:
 
       - name: Install CMake
         uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: '~4.4.0'
 
       - name: Configure
         env:
@@ -58,6 +60,8 @@ jobs:
 
       - name: Install CMake
         uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: '~4.4.0'
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
