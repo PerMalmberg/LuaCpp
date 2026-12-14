@@ -190,9 +190,26 @@ to trace back to the build configuration. Checklist:
      not an error, and doesn't affect correctness.
 
 7. **Include `src/LuaInternals.inc` after the closing `extern "C"` brace**
-   in the Lua unity translation unit. This builds the C++ bridge for
-   protected host-side operations and coroutine hook updates against Lua's
-   internal interfaces; it is not a standalone source file.
+   in the Lua unity translation unit. The `.inc` suffix marks a fragment
+   included once at that location, not a standalone source file or a public
+   header. Including it there keeps the bridge definitions in the same
+   translation unit as Lua's implementation, with C++ linkage.
+
+   - **Protected host calls:** The bridge uses `luaD_pcall` and Lua's private
+     stack layout to protect argument and result conversion without adding a
+     Lua frame that would affect call tracing or recursion limits. It catches
+     `lua_longjmp*` separately to let Lua handle its own errors, while
+     preserving other C++ exceptions for rethrow after Lua restores its
+     execution state. C++ requires the pointed-to type to be complete in
+     this catch clause; Lua defines `lua_longjmp` in `ldo.c`, not in a header.
+   - **Coroutine hooks:** `lua_sethook` can update a thread the caller already
+     has, but Lua's public API cannot enumerate existing threads. The bridge
+     walks the private `allgc` list to find them without retaining references
+     to the coroutines. New threads inherit hooks from their creating thread.
+
+   These dependencies are on Lua 5.5 internals, not on interfaces added by the
+   generated source. Recheck the exception and thread-list assumptions when
+   upgrading Lua.
 
 8. **Add `src/` (this repository) to your include path** so `#include
    "Lua.hpp"` resolves, and make sure Lua's own headers (`lua.h`,
