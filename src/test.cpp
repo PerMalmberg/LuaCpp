@@ -3841,6 +3841,50 @@ TEST_CASE("instruction limit: clear_instruction_limit removes the cap", "[instru
     REQUIRE(ok);
 }
 
+TEST_CASE("instruction hooks: active features retain their own periods", "[instruction-counting][instruction-limit]")
+{
+    Lua lua;
+    lua.enable_instruction_counting(1);
+    lua.set_instruction_limit(1000000, 1000);
+
+    auto [ok, err] = lua.run_script("for i = 1, 100 do local value = i end");
+    REQUIRE(ok);
+    REQUIRE(lua.get_instruction_count() > 0);
+    REQUIRE(lua.get_instruction_count() < 1000);
+}
+
+TEST_CASE("instruction hooks: disabling counting preserves the instruction limit", "[instruction-limit]")
+{
+    Lua lua;
+    lua.set_instruction_limit(1000, 10);
+    lua.enable_instruction_counting(1);
+    lua.disable_instruction_counting();
+
+    auto [ok, err] = lua.run_script("local sum = 0 for i = 1, 100000 do sum = sum + i end");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("instruction limit"));
+}
+
+TEST_CASE("instruction hooks: clearing the limit preserves instruction counting", "[instruction-counting]")
+{
+    Lua lua;
+    lua.enable_instruction_counting(10);
+    lua.set_instruction_limit(1000000, 1);
+    lua.clear_instruction_limit();
+    const auto count_before = lua.get_instruction_count();
+
+    auto [ok, err] = lua.run_script("for i = 1, 1000 do local value = i end");
+    REQUIRE(ok);
+    REQUIRE(lua.get_instruction_count() > count_before);
+}
+
+TEST_CASE("instruction hooks: non-positive periods are rejected", "[instruction-counting][instruction-limit]")
+{
+    Lua lua;
+    REQUIRE_THROWS_AS(lua.enable_instruction_counting(0), std::invalid_argument);
+    REQUIRE_THROWS_AS(lua.set_instruction_limit(100, 0), std::invalid_argument);
+}
+
 // ============================================================
 // recursion depth cap (protection)
 // ============================================================

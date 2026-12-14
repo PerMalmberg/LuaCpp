@@ -413,19 +413,22 @@ class Lua final
     // each firing rather than tracking the exact instruction executed).
     // If instruction-limit protection (set_instruction_limit) is also active,
     // the smaller of the two requested periods is used for both, since Lua
-    // only supports a single count-period per lua_State.
+    // only supports a single count-period per lua_State. `period` must be
+    // positive.
     void enable_instruction_counting(int period = DEFAULT_INSTRUCTION_COUNT_PERIOD)
     {
+        validate_hook_period(period);
         hooks.counting_enabled = true;
+        hooks.counting_period = period;
         hooks.instruction_count = 0;
-        update_count_period(period);
+        update_count_period();
         refresh_hook_mask();
     }
 
     void disable_instruction_counting()
     {
         hooks.counting_enabled = false;
-        update_count_period(0);
+        update_count_period();
         refresh_hook_mask();
     }
 
@@ -439,17 +442,20 @@ class Lua final
     // Lua error (visible via run_script's/call<>'s {false, msg} return),
     // aborting the offending script. See enable_instruction_counting for the
     // note on shared count periods when both features are active together.
+    // `period` must be positive.
     void set_instruction_limit(std::uint64_t limit, int period = DEFAULT_INSTRUCTION_COUNT_PERIOD)
     {
+        validate_hook_period(period);
         hooks.instruction_limit = limit;
-        update_count_period(period);
+        hooks.instruction_limit_period = period;
+        update_count_period();
         refresh_hook_mask();
     }
 
     void clear_instruction_limit()
     {
         hooks.instruction_limit = 0;
-        update_count_period(0);
+        update_count_period();
         refresh_hook_mask();
     }
 
@@ -1061,9 +1067,11 @@ class Lua final
         // does not imply "disabled" (e.g. right after being (re)enabled).
         bool counting_enabled = false;
         std::uint64_t instruction_count = 0;
+        int counting_period = 0;
 
         // Instruction limit (protection) - 0 unambiguously means "no limit set".
         std::uint64_t instruction_limit = 0;
+        int instruction_limit_period = 0;
 
         // Recursion depth cap (protection) - 0 unambiguously means "no cap set".
         int max_depth = 0;
@@ -1135,24 +1143,28 @@ class Lua final
         }
     }
 
-    // Recomputes the requested LUA_MASKCOUNT period as the minimum of whatever
-    // instruction-counting and instruction-limit each currently want, since
-    // lua_sethook only supports one count period per lua_State. Passing 0
-    // means "this feature no longer has an opinion"; if neither feature wants
-    // a period any more, count_period collapses back to 0 (harmless - it's
-    // only used when LUA_MASKCOUNT is actually included in the mask).
-    void update_count_period(int requested)
+    static void validate_hook_period(int period)
+    {
+        if(period <= 0)
+        {
+            throw std::invalid_argument("instruction hook period must be positive");
+        }
+    }
+
+    // Recomputes the shared LUA_MASKCOUNT period from the active features,
+    // since lua_sethook only supports one count period per lua_State.
+    void update_count_period()
     {
         int period = 0;
         if(hooks.counting_enabled)
         {
-            period = period == 0 ? requested : std::min(period, requested);
+            period = hooks.counting_period;
         }
         if(hooks.instruction_limit > 0)
         {
-            period = period == 0 ? requested : std::min(period, requested);
+            period = period == 0 ? hooks.instruction_limit_period : std::min(period, hooks.instruction_limit_period);
         }
-        hooks.count_period = period > 0 ? period : requested;
+        hooks.count_period = period;
     }
 
     // Merges whichever hook-based features are currently active into a single
