@@ -3103,6 +3103,66 @@ TEST_CASE("call: non-string Lua error produces non-empty message", "[call]")
     REQUIRE(!err.empty());
 }
 
+TEST_CASE("Lua error diagnostics do not invoke user formatting", "[run_script][call]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        formatted = false
+        local payload = setmetatable({}, {__tostring = function()
+            formatted = true
+            return "custom error"
+        end})
+        function fail() error(payload) end
+        function was_formatted() return formatted end
+    )")));
+
+    auto [script_ok, script_error] = lua.run_script("fail()");
+    REQUIRE_FALSE(script_ok);
+    REQUIRE_THAT(script_error, Catch::Matchers::ContainsSubstring("table"));
+
+    auto [call_ok, call_error] = lua.call("fail");
+    REQUIRE_FALSE(call_ok);
+    REQUIRE_THAT(call_error, Catch::Matchers::ContainsSubstring("table"));
+    auto [ok, err, formatted] = lua.call<bool>("was_formatted");
+    REQUIRE(ok);
+    REQUIRE_FALSE(formatted);
+}
+
+TEST_CASE("call: argument marshalling honors the Lua memory limit", "[call][memory-limit]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function echo(value) return value end")));
+    lua.set_memory_limit(lua.get_memory_usage() + 1024);
+    auto [ok, err, value] = lua.call<std::string>("echo", std::string(64 * 1024, 'x'));
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("not enough memory"));
+    lua.clear_memory_limit();
+    auto [again_ok, again_err, again_value] = lua.call<std::string>("echo", "ready");
+    REQUIRE(again_ok);
+    REQUIRE(again_value == "ready");
+}
+
+TEST_CASE("call: errors during struct result conversion are reported", "[call][struct]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        function point()
+            return setmetatable({x = 3}, {__index = function(_, field)
+                error('missing point field: ' .. field)
+            end})
+        end
+    )")));
+    auto [ok, err, point] = lua.call<Point>("point");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("missing point field: y"));
+
+    REQUIRE(std::get<0>(lua.run_script("function point() return {x = 3, y = 4} end")));
+    auto [again_ok, again_err, recovered] = lua.call<Point>("point");
+    REQUIRE(again_ok);
+    REQUIRE(recovered.x == 3);
+    REQUIRE(recovered.y == 4);
+}
+
 TEST_CASE("run_script: scripts that return values run successfully", "[run_script]")
 {
     Lua lua;

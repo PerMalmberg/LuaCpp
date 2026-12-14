@@ -96,7 +96,7 @@ if(NOT TARGET lua_static)
   foreach(_lua_src IN LISTS LUA_SOURCES)
     string(APPEND _wrapper_content "#include \"${_lua_src}\"\n")
   endforeach()
-  string(APPEND _wrapper_content "}\n")
+  string(APPEND _wrapper_content "}\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/LuaInternals.inc\"\n")
   file(WRITE "${_wrapper}" "${_wrapper_content}")
 
   add_library(lua_static STATIC "${_wrapper}")

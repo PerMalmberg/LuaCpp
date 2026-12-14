@@ -12,6 +12,7 @@ extern "C"
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,6 +22,11 @@ extern "C"
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace luacpp_detail
+{
+    int protected_call(lua_State* L, void (*function)(lua_State*, void*), void* context);
+} // namespace luacpp_detail
 
 // Determines the C++ return type for a expose_func registration based on the number
 // of declared Lua return values - mirrors the convention used by call<>:
@@ -266,6 +272,10 @@ class Lua final
     // regardless of which libraries are opened.
     explicit Lua(LuaLib libs)
     {
+        if(!state)
+        {
+            throw std::bad_alloc();
+        }
         *static_cast<Lua**>(lua_getextraspace(static_cast<lua_State*>(*this))) = this;
         lua_atpanic(*this, &Lua::panic);
         open_selected_libs(libs);
@@ -575,6 +585,7 @@ class Lua final
 
     std::tuple<bool, std::string> run_script(const char* script)
     {
+        StackGuard guard(*this);
         // Lua's own loader (luaL_loadstring/lua_load) transparently accepts
         // pre-compiled bytecode when the input starts with the bytecode
         // signature byte '\x1b' ('\27', LUA_SIGNATURE[0]) - it skips the
@@ -596,13 +607,13 @@ class Lua final
         // growth on repeated calls
         if(luaL_loadstring(*this, script) != LUA_OK)
         {
-            auto msg = get_error_message();
+            auto msg = get_error_message(guard.L);
             log_error(msg);
             return {false, std::move(msg)};
         }
         if(lua_pcall(*this, 0, 0, 0) != LUA_OK)
         {
-            auto msg = get_error_message();
+            auto msg = get_error_message(guard.L);
             log_error(msg);
             return {false, std::move(msg)};
         }
@@ -622,9 +633,26 @@ class Lua final
     template <typename T>
     void assign(const char* name, const T& value)
     {
-        push(state.get(), decay_for_push(value));
-        write_real_global(name); // bypass protection - this is a trusted C++ call
-        protected_globals.insert(name); // protect it from script-side overwrite by default
+        StackGuard guard(*this);
+        try
+        {
+            const auto status = protect_operation(guard.L,
+                                                  [&](lua_State* L)
+                                                  {
+                                                      push(L, decay_for_push(value));
+                                                      write_real_global(name);
+                                                  });
+            if(status != LUA_OK)
+            {
+                throw std::runtime_error(get_error_message(guard.L));
+            }
+        }
+        catch(const std::runtime_error& e)
+        {
+            log_error(e.what());
+            throw;
+        }
+        protected_globals.insert(name);
     }
 
     // Calls a named Lua global function and collects up to N typed return values.
@@ -643,42 +671,33 @@ class Lua final
     template <typename... ReturnTypes, typename... Args>
     std::tuple<bool, std::string, ReturnTypes...> call(const char* func, Args&&... args)
     {
-        struct StackGuard
-        {
-            lua_State* L;
-            int top;
-            ~StackGuard()
-            {
-                lua_settop(L, top);
-            }
-        } stack_guard{state.get(), lua_gettop(*this)};
-
-        lua_getglobal(*this, func);
-        if(!lua_isfunction(*this, TOP_OF_STACK))
-        {
-            auto msg = "Not a function: " + std::string(func);
-            log_error(msg);
-            return {false, std::move(msg), ReturnTypes{}...};
-        }
-
-        (
-        push(state.get(), decay_for_push(std::forward<Args>(args))),
-        ...); // C++17 fold expression to push all arguments onto the Lua stack
-
-        const auto arg_count = static_cast<int>(sizeof...(Args));
-        const auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
-
-        if(lua_pcall(*this, arg_count, ret_count, 0) != LUA_OK)
-        {
-            auto msg = get_error_message();
-            log_error(msg);
-            return {false, std::move(msg), ReturnTypes{}...};
-        }
-
+        StackGuard guard(*this);
         try
         {
-            auto ret = collect<ReturnTypes...>(std::make_index_sequence<sizeof...(ReturnTypes)>{});
-            return std::tuple_cat(std::make_tuple(true, std::string{}), std::move(ret));
+            std::optional<std::tuple<ReturnTypes...>> results;
+            const auto status =
+            protect_operation(guard.L,
+                              [&](lua_State* L)
+                              {
+                                  constexpr auto arg_count = static_cast<int>(sizeof...(Args));
+                                  constexpr auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
+                                  lua_getglobal(L, func);
+                                  if(!lua_isfunction(L, TOP_OF_STACK))
+                                  {
+                                      throw std::runtime_error("Not a function: " + std::string(func));
+                                  }
+                                  (push(L, decay_for_push(std::forward<Args>(args))), ...);
+                                  lua_call(L, arg_count, ret_count);
+                                  results.emplace(
+                                  collect<ReturnTypes...>(L, std::index_sequence_for<ReturnTypes...>{}));
+                              });
+            if(status != LUA_OK)
+            {
+                auto msg = get_error_message(guard.L);
+                log_error(msg);
+                return {false, std::move(msg), ReturnTypes{}...};
+            }
+            return std::tuple_cat(std::make_tuple(true, std::string{}), std::move(*results));
         }
         catch(const std::runtime_error& e)
         {
@@ -1062,6 +1081,30 @@ class Lua final
     using LuaCloser = std::function<void(lua_State*)>;
     using LuaStatePtr = std::unique_ptr<lua_State, LuaCloser>;
     using LuaFunc = std::function<int(lua_State*)>;
+
+    struct StackGuard
+    {
+        explicit StackGuard(Lua& owner) : L(owner), top(lua_gettop(L))
+        {
+        }
+
+        ~StackGuard()
+        {
+            lua_settop(L, top);
+        }
+
+        lua_State* L;
+        int top;
+    };
+
+    template <typename Operation>
+    static int protect_operation(lua_State* L, Operation&& operation)
+    {
+        // Unlike a C closure invoked by lua_pcall, this adds no Lua frame
+        // that would show up in call tracing or count against recursion caps.
+        return luacpp_detail::protected_call(
+        L, [](lua_State* state, void* context) { (*static_cast<Operation*>(context))(state); }, &operation);
+    }
 
     // Default LUA_MASKCOUNT period (in Lua VM instructions) used by both
     // enable_instruction_counting() and set_instruction_limit() when the
@@ -1657,11 +1700,16 @@ class Lua final
     // trampoline()'s lua_upvalueindex() argument always refer to slot 1.
     static constexpr int WEAK_FUNC_UPVALUE_COUNT = 1;
 
-    const std::string get_error_message()
+    static std::string get_error_message(lua_State* L)
     {
-        const std::string error = luaL_tolstring(*this, TOP_OF_STACK, nullptr);
-        lua_pop(*this, 2); // pop original error object + string pushed by luaL_tolstring
-        return error;
+        const int type = lua_type(L, TOP_OF_STACK);
+        if(type == LUA_TSTRING)
+        {
+            std::size_t size = 0;
+            const char* text = lua_tolstring(L, TOP_OF_STACK, &size);
+            return {text, size};
+        }
+        return std::string("Lua error object of type ") + lua_typename(L, type);
     }
 
     operator lua_State*() const
@@ -2119,12 +2167,13 @@ class Lua final
     // Reads N return values from the top of the Lua stack into a typed tuple.
     // Used by call() to collect results after lua_pcall.
     template <typename... ReturnTypes, std::size_t... Is>
-    std::tuple<ReturnTypes...> collect(std::index_sequence<Is...>) const
+    static std::tuple<ReturnTypes...> collect(lua_State* L, std::index_sequence<Is...>)
     {
         constexpr int N = static_cast<int>(sizeof...(ReturnTypes));
         // Stack layout after lua_pcall (N=3): [-3]=first, [-2]=second, [-1]=last
         // index_sequence {0,1,2} maps to stack indices {0-3, 1-3, 2-3} = {-3,-2,-1}
-        return {read<ReturnTypes>(state.get(), static_cast<int>(Is) - N)...};
+        (void)L;
+        return {read<ReturnTypes>(L, static_cast<int>(Is) - N)...};
     }
 
     // Pushes one field of a registered struct as a named Lua table entry.

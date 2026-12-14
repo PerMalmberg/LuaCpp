@@ -152,9 +152,7 @@ to trace back to the build configuration. Checklist:
    }
    ```
 
-   compiled as a single C++ TU. Compiling each `.c` file individually and
-   linking the objects together also works, as long as each one is wrapped
-   in `extern "C"` and compiled as C++.
+   compiled as a single C++ TU.
 
 4. **On MSVC, compile with `/EHa`, not the default `/EHsc`**, for both the
    Lua sources *and* every one of your own translation units that calls into
@@ -190,7 +188,12 @@ to trace back to the build configuration. Checklist:
      exception across an `extern "C"` boundary by design; this is a warning,
      not an error, and doesn't affect correctness.
 
-7. **Add `src/` (this repository) to your include path** so `#include
+7. **Include `src/LuaInternals.inc` after the closing `extern "C"` brace**
+   in the Lua unity translation unit. This builds the C++ bridge for
+   protected host-side operations against Lua's
+   internal interfaces; it is not a standalone source file.
+
+8. **Add `src/` (this repository) to your include path** so `#include
    "Lua.hpp"` resolves, and make sure Lua's own headers (`lua.h`,
    `lauxlib.h`, `lualib.h`) are reachable on the include path too (they are
    `#include`d, wrapped in `extern "C"`, at the top of `Lua.hpp`).
@@ -253,6 +256,9 @@ auto [ok, err] = lua.run_script("assert(1 + 1 == 2)");
 Executes a Lua string in the current state. Returns `{true, ""}` on success or
 `{false, error_message}` on failure. Globals set during a `run_script` call
 persist for the lifetime of the `Lua` instance.
+
+`run_script()` and `call()` preserve string error messages without invoking
+Lua code to format non-string errors. Non-string errors are reported by type.
 
 Any input starting with the Lua bytecode signature byte (`\x1b`) is rejected
 before it reaches Lua's own loader - `run_script` never executes pre-compiled
@@ -318,6 +324,9 @@ auto [ok3, err3, v] = lua.call<std::vector<int>>("range", 4);
 `ReturnTypes` must appear in the same left-to-right order as the Lua function's
 return values. Specifying fewer types than the function returns is safe - Lua
 discards the extras.
+
+Lua errors while preparing the arguments or reading results are reported the
+same way as errors from the called function.
 
 ---
 
