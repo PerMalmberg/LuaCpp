@@ -75,6 +75,7 @@ by default, avoiding target-name collisions and unnecessary dependencies.
 | `LUACPP_BUILD_TESTS` | `ON` when top-level, else `OFF` | Fetch Catch2 and build/register the `luacpp_tests` test suite. |
 | `LUACPP_ENABLE_ASAN` | `ON` when top-level, else `OFF` | Enable AddressSanitizer for `luacpp_tests` (non-MSVC only). |
 | `LUACPP_ENABLE_API_CHECKS` | `OFF` | Enable Lua C API assertions, including in Release builds. |
+| `LUACPP_MAX_TABLE_READ_DEPTH` | `64` | Maximum table depth for Lua-to-C++ conversion; set with `-DLUACPP_MAX_TABLE_READ_DEPTH=<positive integer>`. |
 
 ## Using LuaCpp in Your Own Project
 
@@ -262,6 +263,13 @@ lua.run_script("assert(add(3, 4) == 7)");
 Containers can be nested (`std::vector<std::vector<int>>`,
 `std::map<std::string, std::vector<int>>`) and can contain registered structs,
 without any extra registration.
+
+Converting Lua tables to C++ values rejects cycles and paths deeper than
+`LUACPP_MAX_TABLE_READ_DEPTH` (default: 64), counting the outer table and
+any container tables. The same Lua table can appear in separate branches;
+each branch gets its own C++ copy. This limit protects the native C++ stack;
+raising it increases stack usage. In non-CMake builds, define the macro
+consistently for every translation unit that includes `Lua.hpp`.
 
 Integer conversions reject values outside the destination type's range.
 `call()` and Lua-invoked C++ bindings report a conversion error;

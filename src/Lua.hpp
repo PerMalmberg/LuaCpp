@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef LUACPP_MAX_TABLE_READ_DEPTH
+#define LUACPP_MAX_TABLE_READ_DEPTH 64
+#endif
+
 extern "C"
 {
 #include <lauxlib.h>
@@ -1964,8 +1968,36 @@ class Lua final
         }
     }
 
+    struct TableReadPath
+    {
+        static_assert(LUACPP_MAX_TABLE_READ_DEPTH > 0 && LUACPP_MAX_TABLE_READ_DEPTH <= std::numeric_limits<int>::max(),
+                      "LUACPP_MAX_TABLE_READ_DEPTH must be a positive int");
+        static constexpr int MAX_DEPTH = LUACPP_MAX_TABLE_READ_DEPTH;
+
+        TableReadPath(lua_State* L, int index, const TableReadPath* parent)
+            : table(lua_topointer(L, index)), parent(parent), depth(1)
+        {
+            for(auto* ancestor = parent; ancestor; ancestor = ancestor->parent)
+            {
+                if(ancestor->table == table)
+                {
+                    throw std::runtime_error("cycle in Lua table conversion");
+                }
+            }
+            if(parent && parent->depth >= MAX_DEPTH)
+            {
+                throw std::runtime_error("Lua table conversion depth limit exceeded");
+            }
+            depth = parent ? parent->depth + 1 : 1;
+        }
+
+        const void* table;
+        const TableReadPath* parent;
+        int depth;
+    };
+
     template <typename T>
-    static T read(lua_State* L, int index)
+    static T read(lua_State* L, int index, const TableReadPath* parent = nullptr)
     {
         const auto actual = std::string(lua_typename(L, lua_type(L, index)));
         if constexpr(std::is_same_v<T, bool>)
@@ -2034,9 +2066,10 @@ class Lua final
             // If a registered field is absent from the Lua table, lua_getfield
             // returns nil and read<Member> will throw a type error. All registered
             // fields must be present and correctly typed in the Lua table.
+            const TableReadPath path(L, index, parent);
             reserve_stack(L, 1);
             T result{};
-            std::apply([&](const auto&... fields) { (read_struct_field(L, index, result, fields), ...); },
+            std::apply([&](const auto&... fields) { (read_struct_field(L, index, result, fields, path), ...); },
                        LuaFields<T>::value);
             return result;
         }
@@ -2047,6 +2080,7 @@ class Lua final
                 throw std::runtime_error("expected table, got " + actual);
             }
 
+            const TableReadPath path(L, index, parent);
             reserve_stack(L, 1);
             T result;
             const lua_Integer len = static_cast<lua_Integer>(lua_rawlen(L, index));
@@ -2054,7 +2088,7 @@ class Lua final
             for(lua_Integer i = 1; i <= len; ++i)
             {
                 lua_rawgeti(L, index, i);
-                result.push_back(read<typename T::value_type>(L, -1));
+                result.push_back(read<typename T::value_type>(L, -1, &path));
                 lua_pop(L, 1);
             }
             return result;
@@ -2066,6 +2100,7 @@ class Lua final
                 throw std::runtime_error("expected table, got " + actual);
             }
 
+            const TableReadPath path(L, index, parent);
             reserve_stack(L, 3);
             T result;
             const int abs_idx = lua_absindex(L, index);
@@ -2076,9 +2111,9 @@ class Lua final
                 // push a copy of the key so lua_tostring cannot mutate the original
                 // during traversal (lua manual: do not call lua_tolstring on a key directly)
                 lua_pushvalue(L, -2);
-                auto key = read<typename T::key_type>(L, -1);
+                auto key = read<typename T::key_type>(L, -1, &path);
                 lua_pop(L, 1); // pop key copy
-                auto val = read<typename T::mapped_type>(L, -1);
+                auto val = read<typename T::mapped_type>(L, -1, &path);
                 lua_pop(L, 1); // pop value; leave original key for next iteration
                 result.emplace(std::move(key), std::move(val));
             }
@@ -2205,10 +2240,14 @@ class Lua final
 
     // Reads one named table entry into a field of a registered struct.
     template <typename Struct, typename Member>
-    static void read_struct_field(lua_State* L, int idx, Struct& s, const LuaField<Struct, Member>& f)
+    static void read_struct_field(lua_State* L,
+                                  int idx,
+                                  Struct& s,
+                                  const LuaField<Struct, Member>& f,
+                                  const TableReadPath& path)
     {
         lua_getfield(L, idx, f.name); // pushes field value; idx still refers to the table
-        s.*f.ptr = read<Member>(L, -1);
+        s.*f.ptr = read<Member>(L, -1, &path);
         lua_pop(L, 1);
     }
 

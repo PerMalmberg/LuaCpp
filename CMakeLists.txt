@@ -22,6 +22,10 @@ option(LUACPP_BUILD_EXAMPLES "Build LuaCpp's sample executable" ${LUACPP_IS_TOP_
 option(LUACPP_BUILD_TESTS "Build and register LuaCpp's own Catch2 test suite" ${LUACPP_IS_TOP_LEVEL})
 option(LUACPP_ENABLE_ASAN "Enable AddressSanitizer for LuaCpp's test suite (non-MSVC only)" ${LUACPP_IS_TOP_LEVEL})
 option(LUACPP_ENABLE_API_CHECKS "Enable Lua C API assertions, including in Release builds" OFF)
+set(LUACPP_MAX_TABLE_READ_DEPTH 64 CACHE STRING "Maximum Lua table nesting depth when converting to C++")
+if(NOT LUACPP_MAX_TABLE_READ_DEPTH MATCHES "^[1-9][0-9]*$" OR LUACPP_MAX_TABLE_READ_DEPTH GREATER 2147483647)
+  message(FATAL_ERROR "LUACPP_MAX_TABLE_READ_DEPTH must be a decimal integer from 1 to 2147483647")
+endif()
 
 # Only force these globally when built standalone. A consuming project may
 # already target a different (or higher) C++ standard, or manage
@@ -185,6 +189,7 @@ if(NOT TARGET LuaCpp)
   add_library(LuaCpp INTERFACE)
   target_link_libraries(LuaCpp INTERFACE lua_static)
   target_include_directories(LuaCpp INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(LuaCpp INTERFACE LUACPP_MAX_TABLE_READ_DEPTH=${LUACPP_MAX_TABLE_READ_DEPTH})
   add_library(LuaCpp::LuaCpp ALIAS LuaCpp)
 endif()
 
