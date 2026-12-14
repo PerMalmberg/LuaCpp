@@ -1858,6 +1858,8 @@ class Lua final
     static int protected_rawset(lua_State* L)
     {
         luaL_checktype(L, 1, LUA_TTABLE);
+        luaL_checkany(L, 2);
+        luaL_checkany(L, 3);
         lua_settop(L, 3);
 
         auto* self = *static_cast<Lua**>(lua_getextraspace(L));
@@ -1886,6 +1888,7 @@ class Lua final
     static int protected_rawget(lua_State* L)
     {
         luaL_checktype(L, 1, LUA_TTABLE);
+        luaL_checkany(L, 2);
         lua_settop(L, 2);
 
         if(is_global_proxy(L, 1))
@@ -1915,9 +1918,13 @@ class Lua final
             {
                 return 2;
             }
-            return 0;
         }
-        return lua_next(L, 1) ? 2 : 0;
+        else if(lua_next(L, 1))
+        {
+            return 2;
+        }
+        lua_pushnil(L);
+        return 1;
     }
 
     static int protected_pairs(lua_State* L)

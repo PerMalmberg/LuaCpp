@@ -4473,6 +4473,24 @@ TEST_CASE("read-only globals: rawset on ordinary tables retains Lua behavior", "
     REQUIRE(ok);
 }
 
+TEST_CASE("read-only globals: raw wrappers preserve Base argument and result counts", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    auto [ok, err] = lua.run_script(R"(
+        local t = { value = 17 }
+        assert(not pcall(rawget, t))
+        assert(not pcall(rawget, _G))
+        assert(rawget(t, nil) == nil and rawget(_G, nil) == nil)
+        assert(not pcall(rawset, t, 'value') and t.value == 17)
+        assert(select('#', next({})) == 1 and next({}) == nil)
+        local last
+        for key in pairs(_G) do last = key end
+        assert(last ~= nil and select('#', next(_G, last)) == 1 and next(_G, last) == nil)
+    )");
+    INFO(err);
+    REQUIRE(ok);
+}
+
 TEST_CASE("read-only globals: rawget and iteration preserve _G reads without exposing real_G", "[read-only-globals]")
 {
     Lua lua(LuaLib::Base);
