@@ -638,17 +638,19 @@ class Lua final
     template <typename... ReturnTypes, typename... Args>
     std::tuple<bool, std::string, ReturnTypes...> call(const char* func, Args&&... args)
     {
+        const int stack_base = lua_gettop(*this);
         lua_getglobal(*this, func);
         if(!lua_isfunction(*this, TOP_OF_STACK))
         {
-            lua_pop(*this, 1); // Remove the non-function value from the stack
+            lua_settop(*this, stack_base);
             auto msg = "Not a function: " + std::string(func);
             log_error(msg);
             return {false, std::move(msg), ReturnTypes{}...};
         }
 
-        (push(state.get(), decay_for_push(std::forward<Args>(args))),
-         ...); // C++17 fold expression to push all arguments onto the Lua stack
+        (
+        push(state.get(), decay_for_push(std::forward<Args>(args))),
+        ...); // C++17 fold expression to push all arguments onto the Lua stack
 
         const auto arg_count = static_cast<int>(sizeof...(Args));
         const auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
@@ -663,12 +665,12 @@ class Lua final
         try
         {
             auto ret = collect<ReturnTypes...>(std::make_index_sequence<sizeof...(ReturnTypes)>{});
-            lua_pop(*this, ret_count);
+            lua_settop(*this, stack_base);
             return std::tuple_cat(std::make_tuple(true, std::string{}), std::move(ret));
         }
         catch(const std::runtime_error& e)
         {
-            lua_pop(*this, ret_count);
+            lua_settop(*this, stack_base);
             log_error(e.what());
             return {false, e.what(), ReturnTypes{}...};
         }

@@ -1023,6 +1023,28 @@ TEST_CASE("vector error: non-table returned where vector expected", "[vector]")
     REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("expected table"));
 }
 
+TEST_CASE("call stack hygiene: malformed struct and vector results do not retain Lua values", "[call][stack]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function bad_vector() return {'bad'} end\n"
+                                       "function bad_struct() return {x='bad', y=1} end")));
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect')")));
+    const auto memory_before = lua.get_memory_usage();
+
+    bool vector_calls_failed = true;
+    bool struct_calls_failed = true;
+    for(int i = 0; i < 1000; ++i)
+    {
+        vector_calls_failed &= !std::get<0>(lua.call<std::vector<int>>("bad_vector"));
+        struct_calls_failed &= !std::get<0>(lua.call<Point>("bad_struct"));
+    }
+
+    REQUIRE(vector_calls_failed);
+    REQUIRE(struct_calls_failed);
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect')")));
+    REQUIRE(lua.get_memory_usage() < memory_before + 32 * 1024);
+}
+
 // ============================================================
 // std::map / std::unordered_map support
 // ============================================================
