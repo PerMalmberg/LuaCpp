@@ -706,12 +706,6 @@ TEST_CASE("expose_func error: wrong argument type", "[expose_func]")
 // ============================================================
 // expose_func - C++ exception handling
 // ============================================================
-// The trampoline that dispatches into a registered C++ callable wraps the
-// call in try/catch(const std::exception&) and turns any thrown exception
-// into a Lua error (via luaL_error) carrying the exception's what() message.
-// These tests exercise that path directly, as opposed to the "call error"
-// tests above which cover Lua's own error()/runtime-error mechanism.
-
 TEST_CASE("expose_func: std::exception thrown in C++ callable surfaces as Lua error", "[expose_func][exceptions]")
 {
     Lua lua;
@@ -746,6 +740,51 @@ TEST_CASE("expose_func: exception thrown in C++ callable surfaces via call<>", "
     auto [ok, err, val] = lua.call<int>("boom", -5);
     REQUIRE_FALSE(ok);
     REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("logic_error path"));
+}
+
+TEST_CASE("expose_func: non-standard exceptions become catchable Lua errors", "[expose_func][exceptions]")
+{
+    Lua lua;
+    constexpr auto message = "C++ callback threw a non-standard exception";
+    const auto contains_message = Catch::Matchers::ContainsSubstring(message);
+    lua.expose_func<int>("boom", std::function<int(int)>(
+                                 [](int n)
+                                 {
+                                     if(n < 0)
+                                     {
+                                         throw 42;
+                                     }
+                                     return n;
+                                 }));
+
+    const auto [script_ok, script_error] = lua.run_script("boom(-1)");
+    CHECK_FALSE(script_ok);
+    CHECK_THAT(script_error, contains_message);
+
+    const auto [call_ok, call_error, ignored] = lua.call<int>("boom", -1);
+    CHECK_FALSE(call_ok);
+    CHECK_THAT(call_error, contains_message);
+
+    std::vector<std::string> logged;
+    lua.enable_error_logging([&logged](std::string_view line) { logged.emplace_back(line); });
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        function catch_boom()
+            local ok, err = pcall(boom, -1)
+            assert(not ok)
+            return err
+        end
+    )")));
+    const auto [caught, catch_error, lua_error] = lua.call<std::string>("catch_boom");
+    INFO(catch_error);
+    REQUIRE(caught);
+    CHECK_THAT(lua_error, contains_message);
+    REQUIRE(logged.size() == 1);
+    CHECK_THAT(logged.front(), contains_message);
+
+    const auto [recovered, recovery_error, result] = lua.call<int>("boom", 7);
+    INFO(recovery_error);
+    REQUIRE(recovered);
+    CHECK(result == 7);
 }
 
 TEST_CASE("expose_func: exception does not prevent a subsequent successful call", "[expose_func][exceptions][stack]")
@@ -1372,6 +1411,27 @@ TEST_CASE("expose_method error: wrong argument type", "[expose_method]")
 }
 
 // expose_method - C++ exception handling
+
+TEST_CASE("expose_method: translate C++ exceptions without changing Lua error objects", "[expose_method][exceptions]")
+{
+    Lua lua;
+    lua.expose_method<Point, int>("boom", std::function<int(Point)>([](Point) -> int { throw 42; }));
+    lua.assign("p", Point{1, 2});
+    const auto [ok, err] = lua.run_script(R"(
+        local ok, err = pcall(function() return p:boom() end)
+        assert(not ok)
+        assert(string.find(err, 'C++ callback threw a non-standard exception', 1, true))
+
+        local original = {}
+        local method = p.boom
+        p.x = nil
+        debug.setmetatable(p, { __index = function() error(original) end })
+        local ok, err = pcall(function() return method(p) end)
+        assert(not ok and err == original)
+    )");
+    INFO(err);
+    REQUIRE(ok);
+}
 
 TEST_CASE("expose_method: std::exception thrown in C++ callable surfaces as Lua error", "[expose_method][exceptions]")
 {
@@ -4047,7 +4107,7 @@ TEST_CASE("error logging: exception thrown by an expose_func callable is logged"
 
     auto [ok, err] = lua.run_script("boom()");
     REQUIRE_FALSE(ok);
-    // Both the trampoline's catch(std::exception) AND run_script's outer
+    // Both the callback exception boundary and run_script's outer
     // lua_pcall-failure path log independently - this is expected: Tier 1
     // (trampoline) logs the raw C++ exception as soon as it's caught, and
     // Tier 2 (run_script) logs the resulting {false, msg} Lua error

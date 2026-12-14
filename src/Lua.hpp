@@ -35,6 +35,10 @@ extern "C"
 namespace luacpp_detail
 {
     int protected_call(lua_State* L, void (*function)(lua_State*, void*), void* context);
+    int invoke_callback(lua_State* L,
+                        int (*function)(lua_State*, const void*),
+                        const void* context,
+                        void (*log_error)(lua_State*, const char*));
     void set_hooks(lua_State* L, lua_Hook hook, int mask, int count);
 } // namespace luacpp_detail
 
@@ -2335,16 +2339,6 @@ class Lua final
     // and expose_method/expose_mutable_method closures.
     //
     // Holds a strong reference while calling, independent of registry changes.
-    //
-    // Calling lua_error()/luaL_error() directly from within this try/catch
-    // frame is safe: Lua is compiled as C++ WITHOUT LUA_USE_LONGJMP, so
-    // lua_error() propagates via a genuine C++ exception (`throw(lua_longjmp*)`
-    // in ldo.c) rather than a raw longjmp. A real C++ throw correctly unwinds
-    // this frame - including running fn's destructor - and is safe to
-    // propagate through an unrelated try/catch(const std::exception&) block
-    // regardless of the compiler's exception model (/EHsc or /EHa), given the
-    // /EHa flag applied to luacpp_lua_static in CMakeLists.txt and the absence of
-    // LUA_USE_LONGJMP.
     static int trampoline(lua_State* L)
     {
         auto* self = *static_cast<Lua**>(lua_getextraspace(L));
@@ -2368,18 +2362,9 @@ class Lua final
             return luaL_error(L, "%s", msg);
         }
 
-        try
-        {
-            return (*fn)(L);
-        }
-        catch(const std::exception& e)
-        {
-            if(self)
-            {
-                self->log_error(e.what());
-            }
-            return luaL_error(L, "%s", e.what());
-        }
+        return luacpp_detail::invoke_callback(
+        L, [](lua_State* L, const void* context) { return (*static_cast<const LuaFunc*>(context))(L); }, fn.get(),
+        [](lua_State* L, const char* message) { (*static_cast<Lua**>(lua_getextraspace(L)))->log_error(message); });
     }
 
     static const void* callable_metatable_key()

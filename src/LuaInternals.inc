@@ -46,6 +46,33 @@ namespace luacpp_detail
         return APIstatus(status);
     }
 
+    int invoke_callback(lua_State* L,
+                        int (*function)(lua_State*, const void*),
+                        const void* context,
+                        void (*log_error)(lua_State*, const char*))
+    {
+        try
+        {
+            return function(L, context);
+        }
+        catch(lua_longjmp*)
+        {
+            // Lua is already unwinding with its own error object.
+            throw;
+        }
+        catch(const std::exception& e)
+        {
+            log_error(L, e.what());
+            return luaL_error(L, "%s", e.what());
+        }
+        catch(...)
+        {
+            constexpr auto message = "C++ callback threw a non-standard exception";
+            log_error(L, message);
+            return luaL_error(L, "%s", message);
+        }
+    }
+
     void set_hooks(lua_State* L, lua_Hook hook, int mask, int count)
     {
         // Threads, including the main thread, are never moved off allgc.

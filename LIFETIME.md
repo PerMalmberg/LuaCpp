@@ -75,9 +75,9 @@ with `/EHa` instead of the default `/EHsc` project-wide (see
 `CMakeLists.txt`), which independently makes even a hypothetical raw
 `longjmp` safe to unwind across a `try`/`catch` frame.
 
-`trampoline()` calls `luaL_error()` directly from within its own
-`try`/`catch(const std::exception&)` block; see the comment on
-`trampoline()` in `Lua.hpp` for the up-to-date rationale.
+The internal bridge rethrows Lua's unwind exception unchanged. It translates
+other C++ exceptions into Lua errors with `luaL_error()`, using `what()` for
+`std::exception` and a generic message otherwise.
 
 ---
 

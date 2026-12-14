@@ -870,10 +870,11 @@ is mutated leaves the Lua-side table completely untouched (no partial
 write-back occurs, since write-back only happens after the callable returns
 normally).
 
-Exceptions that do **not** derive from `std::exception` are not caught by
-LuaCpp and will propagate out of `run_script`/`call`/`expose_*` as a raw C++
-exception - catch it yourself at the call site if that's a possibility for
-your callables.
+Other C++ thrown values become a catchable Lua error with the message
+`C++ callback threw a non-standard exception`. Throw `std::runtime_error`
+if you want to supply a custom message. Lua can catch either kind of
+callback error with `pcall()`; errors raised by Lua itself pass through
+unchanged.
 
 ---
 
