@@ -18,7 +18,6 @@ extern "C"
 #include <cstdlib>
 #include <functional>
 #include <limits>
-#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -743,9 +742,8 @@ class Lua final
         expose_func<ReturnTypes...>(name, keep_alive(), std::move(func));
     }
 
-    // Same as expose_func above, but keeps `owner` alive for as long as the
-    // registered Lua closure exists (i.e. for the lifetime of this Lua
-    // instance, or until it is replaced/erased). Use this overload whenever
+    // Same as expose_func above, but keeps `owner` alive until Lua collects
+    // the closure or the state closes. Use this overload whenever
     // `func` captures a reference to *owner, or to something owned by it,
     // so the closure can never outlive the referent - the shared_ptr copy
     // captured inside the closure keeps the object alive even if all other
@@ -832,8 +830,8 @@ class Lua final
     }
 
     // Same as expose_namespace above, but keeps `owner` alive for as long as
-    // ALL of the module's registered closures exist (i.e. for the lifetime of
-    // this Lua instance, or until module_name is replaced/erased). Use this
+    // ANY of the module's registered closures exist, even after the module
+    // global is replaced or erased if Lua still holds a reference. Use this
     // overload whenever any entry's callable captures a reference to *owner,
     // or to something owned by it - the shared_ptr copy captured inside every
     // entry's closure keeps the object alive even if all other owners release
@@ -855,7 +853,7 @@ class Lua final
     }
 
     // Same as expose_namespace(module_name, owner, entries...) above, but
-    // keeps MULTIPLE owners alive for as long as ALL of the module's
+    // keeps MULTIPLE owners alive for as long as ANY of the module's
     // registered closures exist, for callables whose captures reference more
     // than one shorter-lived object. Bundle the owners with the keep_alive()
     // helper - each is copied by value into every entry's closure alongside
@@ -871,7 +869,7 @@ class Lua final
     template <typename... Owners, typename... Entries>
     void expose_namespace(const char* module_name, std::tuple<std::shared_ptr<Owners>...> owners, Entries... entries)
     {
-        CallableList pending;
+        PendingCallables pending(*this);
         write_protected_global(module_name,
                                [&](lua_State* L)
                                {
@@ -879,7 +877,7 @@ class Lua final
                                    lua_newtable(L);
                                    (register_module_entry(L, std::move(entries), owners, pending), ...);
                                });
-        registered_funcs.splice(registered_funcs.end(), pending);
+        pending.commit();
     }
 
     // Registers a C++ callable as a named method on all Lua instances of StructType.
@@ -1053,7 +1051,30 @@ class Lua final
     using LuaCloser = std::function<void(lua_State*)>;
     using LuaStatePtr = std::unique_ptr<lua_State, LuaCloser>;
     using LuaFunc = std::function<int(lua_State*)>;
-    using CallableList = std::list<std::shared_ptr<LuaFunc>>;
+    using CallableId = std::uint64_t;
+
+    struct PendingCallables
+    {
+        explicit PendingCallables(Lua& owner) : owner(owner)
+        {
+        }
+
+        ~PendingCallables()
+        {
+            for(auto id : ids)
+            {
+                (void)owner.registered_funcs.extract(id);
+            }
+        }
+
+        void commit()
+        {
+            ids.clear();
+        }
+
+        Lua& owner;
+        std::vector<CallableId> ids;
+    };
 
     struct StackGuard
     {
@@ -1568,15 +1589,11 @@ class Lua final
         });
     }
 
-    // Transfers ownership of `wrapper` into registered_funcs (as a shared_ptr)
-    // and registers a trampoline closure holding a weak_ptr to it as a Lua
-    // global named `name` - see push_weak_upvalue for the rationale.
     void register_global_func(const char* name, std::unique_ptr<LuaFunc> wrapper)
     {
-        CallableList pending;
-        pending.emplace_back(std::move(wrapper));
-        write_protected_global(name, [&](lua_State* L) { push_callable(L, pending.back()); });
-        registered_funcs.splice(registered_funcs.end(), pending);
+        PendingCallables pending(*this);
+        write_protected_global(name, [&](lua_State* L) { push_callable(L, std::move(wrapper), pending); });
+        pending.commit();
     }
 
     // Builds a wrapper closure for one LuaModuleFunc entry and stores it as a
@@ -1594,20 +1611,18 @@ class Lua final
     static void register_module_entry(lua_State* L,
                                       LuaModuleFunc<std::tuple<ReturnTypes...>, std::tuple<Args...>> entry,
                                       const KeepAlive& keep_alive,
-                                      CallableList& pending)
+                                      PendingCallables& pending)
     {
-        pending.emplace_back(make_func_wrapper<ReturnTypes...>(std::move(entry.func), keep_alive));
-        push_callable(L, pending.back());
+        push_callable(L, make_func_wrapper<ReturnTypes...>(std::move(entry.func), keep_alive), pending);
         lua_setfield(L, -2, entry.name);
     }
 
     template <typename T>
     void register_method(const char* name, std::unique_ptr<LuaFunc> wrapper)
     {
-        CallableList pending;
-        pending.emplace_back(std::move(wrapper));
-        checked_operation([&](lua_State* L) { add_method_to_registry<T>(L, name, pending.back()); });
-        registered_funcs.splice(registered_funcs.end(), pending);
+        PendingCallables pending(*this);
+        checked_operation([&](lua_State* L) { add_method_to_registry<T>(L, name, std::move(wrapper), pending); });
+        pending.commit();
     }
 
     // Builds the typed trampoline closure shared by both expose_method overloads.
@@ -1717,10 +1732,9 @@ class Lua final
     static constexpr int FIRST_ARG_NO_SELF = 1;
 
     // Every trampoline closure (expose_func/expose_method/expose_mutable_method)
-    // is created with exactly one upvalue - the std::weak_ptr<LuaFunc> pushed by
-    // push_weak_upvalue - so both lua_pushcclosure's upvalue count and
+    // is created with exactly one upvalue holding a callable ID, so both lua_pushcclosure's upvalue count and
     // trampoline()'s lua_upvalueindex() argument always refer to slot 1.
-    static constexpr int WEAK_FUNC_UPVALUE_COUNT = 1;
+    static constexpr int CALLABLE_UPVALUE_COUNT = 1;
 
     static std::string get_error_message(lua_State* L)
     {
@@ -1743,15 +1757,13 @@ class Lua final
         return state.get();
     }
 
-    // Owns the shared references to registered LuaFunc trampolines. Declared
-    // before state so it is destroyed after lua_close(). Stored as shared_ptr
-    // (not unique_ptr) because the Lua closure itself only holds a
-    // std::weak_ptr<LuaFunc> upvalue (see push_weak_upvalue / trampoline): if a
-    // stale closure ever survives past this container's own destruction (e.g.
-    // a coroutine resumed after teardown - see LIFETIME.md item 5), calling it
-    // observes an expired weak_ptr and raises a catchable Lua error instead of
-    // dereferencing freed memory.
-    CallableList registered_funcs;
+    // The closure's userdata finalizer retires its ID during normal collection.
+    // During lua_close all IDs stay valid until user finalizers finish.
+    // Rollback and collection use extract() to unlink an entry and return an
+    // owning node handle. The discarded handle is destroyed at the semicolon,
+    // so captures that may reenter Lua are released after the map is updated.
+    std::unordered_map<CallableId, std::shared_ptr<LuaFunc>> registered_funcs;
+    CallableId last_callable_id = 0;
 
     // Names that script-side writes are currently rejected for - see
     // protect_global/unprotect_global and setup_global_protection_proxy().
@@ -2322,10 +2334,7 @@ class Lua final
     // Non-capturing lua_CFunction used as the trampoline for both expose_func
     // and expose_method/expose_mutable_method closures.
     //
-    // Reads a std::weak_ptr<LuaFunc> from upvalue slot 1 (a full userdata, not
-    // light userdata - see push_weak_upvalue) and attempts to lock() it before
-    // calling. If the referenced LuaFunc no longer exists the weak_ptr is
-    // expired and a Lua error is raised instead of dereferencing freed memory.
+    // Holds a strong reference while calling, independent of registry changes.
     //
     // Calling lua_error()/luaL_error() directly from within this try/catch
     // frame is safe: Lua is compiled as C++ WITHOUT LUA_USE_LONGJMP, so
@@ -2339,8 +2348,16 @@ class Lua final
     static int trampoline(lua_State* L)
     {
         auto* self = *static_cast<Lua**>(lua_getextraspace(L));
-        auto* weak = static_cast<std::weak_ptr<LuaFunc>*>(lua_touserdata(L, lua_upvalueindex(WEAK_FUNC_UPVALUE_COUNT)));
-        auto fn = weak->lock();
+        const auto* id = get_callable_id(L, lua_upvalueindex(CALLABLE_UPVALUE_COUNT));
+        std::shared_ptr<LuaFunc> fn;
+        if(self && id)
+        {
+            const auto found = self->registered_funcs.find(*id);
+            if(found != self->registered_funcs.end())
+            {
+                fn = found->second;
+            }
+        }
         if(!fn)
         {
             const char* msg = "stale function reference: the registered C++ callable no longer exists";
@@ -2365,47 +2382,102 @@ class Lua final
         }
     }
 
-    // GC metamethod for the weak upvalue userdata created by push_weak_upvalue.
-    // Destroys the std::weak_ptr<LuaFunc> in place; the pointee LuaFunc itself
-    // (if still alive) is owned independently by registered_funcs and is
-    // unaffected by this.
-    static int weak_upvalue_gc(lua_State* L)
+    static const void* callable_metatable_key()
     {
-        auto* weak = static_cast<std::weak_ptr<LuaFunc>*>(lua_touserdata(L, 1));
-        weak->~weak_ptr<LuaFunc>();
+        static const char key = 0;
+        return &key;
+    }
+
+    static const CallableId* get_callable_id(lua_State* L, int index)
+    {
+        if(lua_type(L, index) != LUA_TUSERDATA || lua_rawlen(L, index) != sizeof(CallableId) ||
+           !lua_getmetatable(L, index))
+        {
+            return nullptr;
+        }
+        lua_rawgetp(L, LUA_REGISTRYINDEX, callable_metatable_key());
+        const bool matches = lua_rawequal(L, -1, -2);
+        lua_pop(L, 2);
+        return matches ? static_cast<const CallableId*>(lua_touserdata(L, index)) : nullptr;
+    }
+
+    static int callable_gc(lua_State* L)
+    {
+        auto* self = *static_cast<Lua**>(lua_getextraspace(L));
+        if(self && self->state)
+        {
+            if(const auto* id = get_callable_id(L, 1))
+            {
+                // Lua clears weak keys after marking objects reachable from
+                // pending finalizers. If one can still reach the closure,
+                // keep it callable and check again in a later collection.
+                if(lua_getiuservalue(L, 1, 1) == LUA_TTABLE)
+                {
+                    lua_pushnil(L);
+                    if(lua_next(L, -2))
+                    {
+                        lua_getmetatable(L, 1);
+                        lua_setmetatable(L, 1);
+                        return 0;
+                    }
+                }
+                (void)self->registered_funcs.extract(*id);
+            }
+        }
         return 0;
     }
 
-    // Pushes a full-userdata upvalue holding a std::weak_ptr<LuaFunc> referring
-    // to `fn`. Full userdata (with a __gc metamethod) is used instead of light
-    // userdata so the upvalue never holds a raw pointer into registered_funcs:
-    // if the LuaFunc is ever destroyed while a stale closure is still
-    // reachable from Lua, trampoline() observes the expired weak_ptr and
-    // raises a catchable Lua error instead of dereferencing freed memory.
-    static void push_weak_upvalue(lua_State* L, const std::shared_ptr<LuaFunc>& fn)
+    static void track_callable_closure(lua_State* L)
     {
-        static const char metatable_key = 0;
-        if(lua_rawgetp(L, LUA_REGISTRYINDEX, &metatable_key) == LUA_TNIL)
+        static const char weak_keys_metatable_key = 0;
+        // Stack: userdata, closure. The userdata's only link back to the
+        // closure must be weak so its own finalizer cannot keep it alive.
+        lua_createtable(L, 0, 1);
+        if(lua_rawgetp(L, LUA_REGISTRYINDEX, &weak_keys_metatable_key) == LUA_TNIL)
+        {
+            lua_pop(L, 1);
+            lua_createtable(L, 0, 1);
+            lua_pushliteral(L, "k");
+            lua_setfield(L, -2, "__mode");
+            lua_pushvalue(L, -1);
+            lua_rawsetp(L, LUA_REGISTRYINDEX, &weak_keys_metatable_key);
+        }
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -2);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, -3);
+        lua_setiuservalue(L, -3, 1);
+        lua_remove(L, -2);
+    }
+
+    static void push_callable(lua_State* L, std::unique_ptr<LuaFunc> fn, PendingCallables& pending)
+    {
+        reserve_stack(L, 5);
+        if(lua_rawgetp(L, LUA_REGISTRYINDEX, callable_metatable_key()) == LUA_TNIL)
         {
             lua_pop(L, 1);
             lua_newtable(L);
-            lua_pushcfunction(L, &Lua::weak_upvalue_gc);
+            lua_pushcfunction(L, &Lua::callable_gc);
             lua_setfield(L, -2, "__gc");
             lua_pushvalue(L, -1);
-            lua_rawsetp(L, LUA_REGISTRYINDEX, &metatable_key);
+            lua_rawsetp(L, LUA_REGISTRYINDEX, callable_metatable_key());
         }
 
-        void* mem = lua_newuserdatauv(L, sizeof(std::weak_ptr<LuaFunc>), 0);
-        new(mem) std::weak_ptr<LuaFunc>(fn);
+        auto& owner = pending.owner;
+        if(owner.last_callable_id == std::numeric_limits<CallableId>::max())
+        {
+            throw std::runtime_error("Lua callable ID limit exceeded");
+        }
+        const auto id = ++owner.last_callable_id;
+        pending.ids.push_back(id);
+        owner.registered_funcs.emplace(id, std::move(fn));
+        void* mem = lua_newuserdatauv(L, sizeof(CallableId), 1);
+        new(mem) CallableId(id);
         lua_insert(L, -2);
         lua_setmetatable(L, -2);
-    }
-
-    static void push_callable(lua_State* L, const std::shared_ptr<LuaFunc>& fn)
-    {
-        reserve_stack(L, 3);
-        push_weak_upvalue(L, fn);
-        lua_pushcclosure(L, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT);
+        lua_pushvalue(L, -1);
+        lua_pushcclosure(L, &Lua::trampoline, CALLABLE_UPVALUE_COUNT);
+        track_callable_closure(L);
     }
 
     // Returns a unique void* identifying type T in the Lua registry.
@@ -2419,11 +2491,13 @@ class Lua final
     }
 
     // Looks up (or creates) the per-type metatable for T in the Lua registry and
-    // adds a trampoline closure holding a weak_ptr to `fn` to its __index
-    // sub-table under `name` - see push_weak_upvalue for the rationale.
+    // adds a trampoline closure to its __index sub-table under `name`.
     // Leaves the Lua stack balanced.
     template <typename T>
-    static void add_method_to_registry(lua_State* L, const char* name, const std::shared_ptr<LuaFunc>& fn)
+    static void add_method_to_registry(lua_State* L,
+                                       const char* name,
+                                       std::unique_ptr<LuaFunc> fn,
+                                       PendingCallables& pending)
     {
         reserve_stack(L, 4);
         const bool new_type = lua_rawgetp(L, LUA_REGISTRYINDEX, get_type_key<T>()) == LUA_TNIL;
@@ -2469,7 +2543,7 @@ class Lua final
             throw std::runtime_error(std::string("method '") + name + "' is already registered on this type");
         }
 
-        push_callable(L, fn);
+        push_callable(L, std::move(fn), pending);
         lua_rawset(L, -3); // __index_table[name] = closure
         lua_pop(L, 1);
         if(new_type)

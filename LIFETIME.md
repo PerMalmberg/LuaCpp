@@ -52,26 +52,20 @@ overloads).
 
 ## 2. `Lua` outliving registered callables
 
-`registered_funcs` stores `std::shared_ptr<LuaFunc>`. Every Lua closure
-created by `expose_func`/`expose_method`/`expose_mutable_method` embeds a
-`std::weak_ptr<LuaFunc>` inside a full userdata upvalue (via
-`push_weak_upvalue()`), with a `__gc` metamethod that destroys the
-`weak_ptr` when Lua collects it - never a raw `LuaFunc*`. `trampoline()`
-calls `weak_ptr::lock()` before invoking the callable:
+Each exposed closure holds a callable ID in a full userdata upvalue.
+`registered_funcs` maps IDs to `std::shared_ptr<LuaFunc>`. `trampoline()`
+takes a strong reference to the callable for the duration of the invocation
+and raises a Lua error if it cannot resolve the ID.
 
-```cpp
-auto fn = weak->lock();
-if(!fn) { /* raise a catchable Lua error: "stale function reference: ..." */ }
-```
-
-This turns what would otherwise be silent UB (dereferencing a freed
-`LuaFunc`) into a catchable Lua runtime error, *if* the `shared_ptr` is ever
-released down to zero strong references while a closure referencing it is
-still reachable from Lua. Today, `registered_funcs` (owned by the `Lua`
-instance) is the sole permanent strong owner and nothing currently erases
-entries from it while the Lua state is alive, so this path is currently
-unreachable through the public API. Explicit teardown destroys the Lua
-state before releasing the callables.
+Replacing or removing a binding leaves saved references to the old closure
+callable. During normal collection, the upvalue's `__gc` removes its registry
+entry once the closure is no longer reachable. The userdata tracks its closure
+via a weak table key: Lua clears weak keys after marking what pending
+finalizers can reach. If the key survives, the userdata re-registers its
+finalizer so that a Lua finalizer can still call or save the closure.
+Failed registrations release their staged callables without waiting for Lua
+collection. During `lua_close`, all registered callables remain available
+until every Lua finalizer has run, regardless of finalizer order.
 
 Lua is compiled as C++ *without* `LUA_USE_LONGJMP`, so `lua_error()`
 propagates via a genuine C++ exception (`throw(lua_longjmp*)` in `ldo.c`)
@@ -201,19 +195,14 @@ lua.run_script("coroutine.resume(co)"); // UB: calls into a destroyed `sensor`
 
 - Use the `std::shared_ptr<Owner>` overloads of `expose_func`/
   `expose_method` (item 1) instead of raw reference captures - the closure
-  keeps `owner` alive for as long as it is registered, regardless of
+  keeps `owner` alive for as long as the closure is reachable, regardless of
   when/whether a coroutine resumes it.
 - Sandbox: construct with a `LuaLib` bitmask that excludes
   `LuaLib::Coroutine` (see the Sandboxing section of `README.md`) if
   coroutines are not needed by the embedding scripts - the simplest
   concrete mitigation available today.
-- The `weak_ptr` trampoline from item 2 only guards against the
-  *registered `LuaFunc` object itself* being destroyed. Since nothing in
-  the public API currently removes an entry from `registered_funcs` before
-  the whole `Lua` instance is destroyed, this protection is presently
-  dormant/forward-looking - it does **not** protect against a captured raw
-  reference to some *other* object (like `sensor` above) going stale, which
-  is the scenario that actually matters for coroutines.
+- Tracking the closure's lifetime does **not** protect a captured raw
+  reference to some other object (like `sensor` above).
 - `close()` destroys the entire Lua state, so no coroutine can resume after
   it returns. This does not protect raw captures that become invalid before
   the call to `close()`.

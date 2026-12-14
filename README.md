@@ -603,13 +603,17 @@ lua.expose_func<int>("read_sensor", sensor,
     std::function<int()>([raw = sensor.get()] { return raw->read(); }));
 ```
 
+Replacing or removing the Lua binding does not invalidate a saved reference
+to its closure. The closure keeps its owners until Lua collects it or the
+state closes.
+
 If a callable's captures reference **more than one** shorter-lived object,
 bundle them with `Lua::keep_alive()` - the single-owner overload above can
 only keep one object alive per registered closure, and there is no way to
 compose two single-owner registrations to cover both (a second `expose_func`
 call under the same name doesn't add an owner to the first closure, it
 replaces the whole registration). `keep_alive()` bundles as many owners as
-needed into one closure, each kept alive for as long as it is registered:
+needed into one closure, each kept alive for the lifetime of that closure:
 
 ```cpp
 auto sensor = std::make_shared<Sensor>();

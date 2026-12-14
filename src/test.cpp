@@ -581,6 +581,81 @@ TEST_CASE("close(): runs reachable finalizers before returning", "[lifetime]")
     REQUIRE(calls == 1);
 }
 
+TEST_CASE("close(): older finalizers can call later registered functions", "[lifetime]")
+{
+    int observed = 0;
+    auto owner = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = owner;
+    const auto* value = owner.get();
+    {
+        Lua lua;
+        REQUIRE(std::get<0>(lua.run_script("held = setmetatable({}, {__gc = function() on_finalize() end})")));
+        lua.expose_func("on_finalize", std::move(owner),
+                        std::function<void()>([&observed, value] { observed = *value; }));
+
+        SECTION("explicit close")
+        {
+            lua.close();
+            CHECK(observed == 42);
+            CHECK(weak.expired());
+        }
+        SECTION("implicit close")
+        {
+        }
+    }
+    CHECK(observed == 42);
+    CHECK(weak.expired());
+}
+
+TEST_CASE("expose_func: replacement releases unreferenced owners on collection", "[expose_func][lifetime]")
+{
+    Lua lua;
+    auto owner = std::make_shared<int>(1);
+    std::weak_ptr<int> weak = owner;
+    lua.expose_func<int>("value", std::move(owner), std::function<int()>([] { return 1; }));
+    lua.expose_func<int>("value", std::function<int()>([] { return 2; }));
+
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect'); assert(value() == 2)")));
+    CHECK(weak.expired());
+}
+
+TEST_CASE("expose_func: Lua finalizers can call and save otherwise unreachable functions", "[expose_func][lifetime]")
+{
+    Lua lua;
+    SECTION("incremental GC")
+    {
+        REQUIRE(std::get<0>(lua.run_script("collectgarbage('incremental')")));
+    }
+    SECTION("generational GC")
+    {
+        REQUIRE(std::get<0>(lua.run_script("collectgarbage('generational')")));
+    }
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        collectgarbage('stop')
+        held = setmetatable({}, {__gc = function(self)
+            observed = self.callback()
+            saved = self.callback
+        end})
+    )")));
+    auto owner = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = owner;
+    const auto* value = owner.get();
+    lua.expose_func<int>("value", std::move(owner), std::function<int()>([value] { return *value; }));
+    REQUIRE(std::get<0>(lua.run_script("held.callback = value")));
+    lua.sandbox_deny("value");
+    const auto [ok, err] = lua.run_script(R"(
+        held = nil
+        collectgarbage('collect')
+        assert(observed == 42, tostring(observed))
+        assert(saved() == 42)
+    )");
+    INFO(err);
+    REQUIRE(ok);
+    REQUIRE_FALSE(weak.expired());
+    REQUIRE(std::get<0>(lua.run_script("saved = nil; collectgarbage('collect')")));
+    CHECK(weak.expired());
+}
+
 TEST_CASE("close(): cannot destroy a state from an active callback", "[lifetime]")
 {
     Lua lua;
@@ -1696,13 +1771,16 @@ TEST_CASE("duplicate method: expose_mutable_method then expose_method throws", "
                       std::runtime_error);
 }
 
-TEST_CASE("duplicate method: expose_method twice with same name throws", "[expose_method]")
+TEST_CASE("duplicate method: expose_method twice with same name throws", "[expose_method][lifetime]")
 {
     Lua lua;
     lua.expose_method<Point, int>("baz", std::function<int(Point)>([](Point p) { return p.x + p.y; }));
-    REQUIRE_THROWS_AS((lua.expose_method<Point, int>("baz",
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = owner;
+    REQUIRE_THROWS_AS((lua.expose_method<Point, int>("baz", std::move(owner),
                                                      std::function<int(Point)>([](Point p) { return p.x - p.y; }))),
                       std::runtime_error);
+    CHECK(weak.expired());
 }
 
 TEST_CASE("duplicate method: expose_mutable_method twice with same name throws", "[expose_mutable_method]")
@@ -2322,6 +2400,24 @@ TEST_CASE("expose_namespace: close() releases registered owners", "[expose_names
     REQUIRE_FALSE(weak.expired());
     lua.close();
     REQUIRE(weak.expired());
+}
+
+TEST_CASE("expose_namespace: a saved entry keeps its owner after replacement", "[expose_namespace][lifetime]")
+{
+    Lua lua;
+    auto owner = std::make_shared<int>(42);
+    std::weak_ptr<int> weak = owner;
+    const auto* value = owner.get();
+    lua.expose_namespace("example_ns", std::move(owner),
+                         lua_module_func<int>("read", std::function<int()>([value] { return *value; })),
+                         lua_module_func<>("noop", std::function<void()>([] {})));
+    REQUIRE(std::get<0>(lua.run_script("saved = example_ns.read")));
+
+    lua.expose_namespace("example_ns", lua_module_func<int>("read", std::function<int()>([] { return 1; })));
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect'); assert(example_ns.read() == 1)")));
+    REQUIRE_FALSE(weak.expired());
+    REQUIRE(std::get<0>(lua.run_script("assert(saved() == 42); saved = nil; collectgarbage('collect')")));
+    CHECK(weak.expired());
 }
 
 TEST_CASE("expose_namespace: shared_ptr owner keeps referenced object alive for all entries",
@@ -4375,6 +4471,26 @@ TEST_CASE("memory limit: failed registrations leave bindings unchanged", "[memor
     REQUIRE(std::get<0>(lua.run_script("assert(value() == 2 and sample.value() == 2 and after:get_x() == 3)\n"
                                        "after:reset()\n"
                                        "assert(after:get_x() == 0)")));
+}
+
+TEST_CASE("memory limit: a failed module replacement releases staged owners", "[memory-limit][lifetime]")
+{
+    Lua lua;
+    const std::function<int()> old_value = [] { return 1; };
+    const std::function<int()> new_value = [] { return 2; };
+    lua.expose_namespace("sample", lua_module_func<int>("value", old_value));
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('stop')")));
+
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = owner;
+    const std::string oversized_name(64 * 1024, 'x');
+    lua.set_memory_limit(lua.get_memory_usage() + 4096);
+    CHECK_THROWS_WITH(lua.expose_namespace("sample", std::move(owner), lua_module_func<int>("value", new_value),
+                                           lua_module_func<int>(oversized_name.c_str(), new_value)),
+                      Catch::Matchers::ContainsSubstring("not enough memory"));
+    CHECK(weak.expired());
+    lua.clear_memory_limit();
+    REQUIRE(std::get<0>(lua.run_script("assert(sample.value() == 1)")));
 }
 
 TEST_CASE("sandboxing: nested removal does not invoke table metamethods", "[sandboxing]")
