@@ -134,7 +134,7 @@ block(SCOPE_FOR VARIABLES PROPAGATE luacpp_lua_SOURCE_DIR LUA_SRC_DIR LUA_PUBLIC
   # Lua intentionally throws through its extern "C" API boundary; its bit-
   # shift expressions trigger C4334 when compiled as C++. Keep both warnings
   # local to the generated Lua amalgamation.
-  string(APPEND _wrapper_content "#pragma warning(disable: 4297 4334)\n")
+  string(APPEND _wrapper_content "#ifdef _MSC_VER\n#pragma warning(disable: 4297 4334)\n#endif\n")
   string(APPEND _wrapper_content "extern \"C\" {\n")
 
   foreach(_lua_src IN LISTS LUA_SOURCES)
