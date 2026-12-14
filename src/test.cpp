@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "Lua.hpp"
+#include "test_lua_include.hpp"
 
 template <typename T>
 struct LogicErrorAllocator
