@@ -326,8 +326,8 @@ owners) - see the memory-tool file for full details of each step.
   NOT using LUA_USE_LONGJMP - Lua's own native C++ exception handling is
   used at the lua_pcall boundary instead, which correctly unwinds
   destructors. MSVC needs /EHa (not default /EHsc) applied as a PUBLIC
-  usage requirement on `lua_static` so it propagates to consumers too.
-- CMake targets: `lua_static`, `luacpp_example`, `luacpp_tests` (build via
+  usage requirement on `luacpp_lua_static` so it propagates to consumers too.
+- CMake targets: `luacpp_lua_static`, `luacpp_example`, `luacpp_tests` (build via
   `cmake -B build && cmake --build build`, test via `ctest --test-dir
   build`). LUACPP_BUILD_EXAMPLES/LUACPP_BUILD_TESTS/LUACPP_ENABLE_ASAN
   options default to ON only when LuaCpp is the top-level project.

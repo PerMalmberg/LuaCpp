@@ -2343,7 +2343,7 @@ class Lua final
     // this frame - including running fn's destructor - and is safe to
     // propagate through an unrelated try/catch(const std::exception&) block
     // regardless of the compiler's exception model (/EHsc or /EHa), given the
-    // /EHa flag applied to lua_static in CMakeLists.txt and the absence of
+    // /EHa flag applied to luacpp_lua_static in CMakeLists.txt and the absence of
     // LUA_USE_LONGJMP.
     static int trampoline(lua_State* L)
     {

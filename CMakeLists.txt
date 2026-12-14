@@ -47,12 +47,13 @@ endif()
 # ---------------------------------------------------------------------------
 include(FetchContent)
 
-# Guard the whole lua_static definition so that if LuaCpp ends up included
+# Use a LuaCpp-specific target: a parent's lua_static may not include our
+# bridge or be built as C++. Guard the definition so if LuaCpp is included
 # more than once in the same build (a "diamond dependency" - e.g. two
 # different third-party libraries both pull in LuaCpp via FetchContent),
 # the second inclusion is a harmless no-op instead of a duplicate-target
 # error.
-if(NOT TARGET lua_static)
+if(NOT TARGET luacpp_lua_static)
 
   FetchContent_Declare(
     lua
@@ -92,7 +93,7 @@ if(NOT TARGET lua_static)
   # Lua .c source inside one `extern "C" { ... }` block. This single-TU
   # approach builds and passes all tests reliably on Windows, Linux and
   # macOS (Windows correctness depends on the /EHa flag applied to
-  # lua_static below), and is kept for its simplicity.
+  # luacpp_lua_static below), and is kept for its simplicity.
   set(LUA_CXX_WRAPPER_DIR "${CMAKE_BINARY_DIR}/generated/lua_cxx")
   file(MAKE_DIRECTORY ${LUA_CXX_WRAPPER_DIR})
 
@@ -108,11 +109,11 @@ if(NOT TARGET lua_static)
   string(APPEND _wrapper_content "}\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/LuaInternals.inc\"\n")
   file(WRITE "${_wrapper}" "${_wrapper_content}")
 
-  add_library(lua_static STATIC "${_wrapper}")
+  add_library(luacpp_lua_static STATIC "${_wrapper}")
   set_source_files_properties("${_wrapper}" PROPERTIES LANGUAGE CXX)
 
-  target_include_directories(lua_static PUBLIC ${LUA_SRC_DIR})
-  target_compile_features(lua_static PUBLIC cxx_std_17)
+  target_include_directories(luacpp_lua_static PUBLIC ${LUA_SRC_DIR})
+  target_compile_features(luacpp_lua_static PUBLIC cxx_std_17)
 
   # Lua's ldo.c auto-selects its error-propagation mechanism based on whether
   # it detects a C++ compiler: when __cplusplus is defined it switches from
@@ -121,15 +122,15 @@ if(NOT TARGET lua_static)
   # boundary). This is Lua's own documented/supported mechanism for
   # embedding in C++ and, unlike raw longjmp, properly unwinds the C++ stack
   # and runs destructors. This project relies on that behavior, together
-  # with the /EHa flag applied to lua_static below (required for this to be
+  # with the /EHa flag applied to luacpp_lua_static below (required for this to be
   # safe on MSVC), so LUA_USE_LONGJMP is intentionally never defined here.
 
   # Platform-specific Lua defines and system libraries.
   # lua.c (the interactive REPL) is excluded from the build so LUA_USE_READLINE
   # never pulls in libreadline on any platform.
   if(MSVC)
-    target_compile_options(lua_static PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2> /W3)
-    target_compile_definitions(lua_static PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(luacpp_lua_static PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2> /W3)
+    target_compile_definitions(luacpp_lua_static PRIVATE _CRT_SECURE_NO_WARNINGS)
 
     # MSVC defaults to /EHsc (synchronous C++ exceptions only). Even though
     # Lua no longer uses setjmp/longjmp for error handling (LUA_USE_LONGJMP is
@@ -146,48 +147,48 @@ if(NOT TARGET lua_static)
     # units built inside THIS CMakeLists.txt - it does not reach the
     # consumer's own targets that #include Lua.hpp and call into it. By
     # attaching /EHa (and /bigobj, needed because /EHa generates more unwind
-    # metadata) as a PUBLIC usage requirement on lua_static, CMake
+    # metadata) as a PUBLIC usage requirement on luacpp_lua_static, CMake
     # automatically appends both flags to the compile command line of any
     # target that does target_link_libraries(<consumer> PRIVATE|PUBLIC
-    # lua_static) - including in a completely separate top-level project.
+    # luacpp_lua_static) - including in a completely separate top-level project.
     # MSVC resolves conflicting /EH* switches by taking the last one on the
     # command line, and CMake always places a target's own (PUBLIC/INTERFACE)
     # compile options after the directory-wide defaults, so this reliably
     # overrides the consumer's default /EHsc without them having to do
     # anything themselves.
-    target_compile_options(lua_static PUBLIC /EHa /bigobj)
+    target_compile_options(luacpp_lua_static PUBLIC /EHa /bigobj)
   elseif(APPLE)
     # AppleClang doesn't know the GCC-specific -Wmaybe-uninitialized warning;
     # use its closest equivalent instead (see the Linux branch below for why
     # this is downgraded from an error).
-    target_compile_options(lua_static PRIVATE -O2 -Wall -Wextra -Werror -Wno-error=uninitialized)
-    target_compile_definitions(lua_static PRIVATE LUA_USE_MACOSX)
-    target_link_libraries(lua_static PUBLIC m)
+    target_compile_options(luacpp_lua_static PRIVATE -O2 -Wall -Wextra -Werror -Wno-error=uninitialized)
+    target_compile_definitions(luacpp_lua_static PRIVATE LUA_USE_MACOSX)
+    target_link_libraries(luacpp_lua_static PUBLIC m)
   else() # Linux
     # -Wmaybe-uninitialized triggers false positives in the (unmodified) Lua C
     # sources once they are compiled as C++, because GCC's flow analysis for
     # unions/structs differs between the two languages. Downgrade it to a
     # warning instead of disabling -Werror for the rest of the target.
-    target_compile_options(lua_static PRIVATE -O2 -Wall -Wextra -Werror
+    target_compile_options(luacpp_lua_static PRIVATE -O2 -Wall -Wextra -Werror
       $<$<CXX_COMPILER_ID:GNU>:-Wno-error=maybe-uninitialized>)
-    target_compile_definitions(lua_static PRIVATE LUA_USE_LINUX)
-    target_link_libraries(lua_static PUBLIC m dl)
+    target_compile_definitions(luacpp_lua_static PRIVATE LUA_USE_LINUX)
+    target_link_libraries(luacpp_lua_static PUBLIC m dl)
   endif()
 
-endif() # NOT TARGET lua_static
+endif() # NOT TARGET luacpp_lua_static
 
 # ---------------------------------------------------------------------------
 # LuaCpp: the target consumers should actually link against.
 # ---------------------------------------------------------------------------
-# Lua.hpp is header-only on top of the compiled lua_static library, so this
+# Lua.hpp is header-only on top of the compiled luacpp_lua_static library, so this
 # is a plain INTERFACE target: it contributes no object code of its own, it
-# just bundles "link against lua_static" + "add src/ to the include path"
-# (and, transitively via lua_static, the /EHa usage requirement on MSVC)
+# just bundles "link against luacpp_lua_static" + "add src/ to the include path"
+# (and, transitively via luacpp_lua_static, the /EHa usage requirement on MSVC)
 # into a single target consumers can depend on with one line:
 #   target_link_libraries(your_target PRIVATE LuaCpp::LuaCpp)
 if(NOT TARGET LuaCpp)
   add_library(LuaCpp INTERFACE)
-  target_link_libraries(LuaCpp INTERFACE lua_static)
+  target_link_libraries(LuaCpp INTERFACE luacpp_lua_static)
   target_include_directories(LuaCpp INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_definitions(LuaCpp INTERFACE LUACPP_MAX_TABLE_READ_DEPTH=${LUACPP_MAX_TABLE_READ_DEPTH})
   add_library(LuaCpp::LuaCpp ALIAS LuaCpp)
@@ -259,6 +260,22 @@ if(LUACPP_BUILD_TESTS)
 
   enable_testing()
   catch_discover_tests(luacpp_tests)
+
+  if(LUACPP_IS_TOP_LEVEL)
+    add_test(NAME luacpp_consumer_target_collision
+      COMMAND "${CMAKE_CTEST_COMMAND}"
+        --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake-consumer" "${CMAKE_CURRENT_BINARY_DIR}/cmake-consumer"
+        --build-generator "${CMAKE_GENERATOR}"
+        --build-generator-platform "${CMAKE_GENERATOR_PLATFORM}"
+        --build-generator-toolset "${CMAKE_GENERATOR_TOOLSET}"
+        --build-config "$<CONFIG>"
+        --build-target luacpp_consumer
+        --build-noclean
+        --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DFETCHCONTENT_SOURCE_DIR_LUA=${lua_SOURCE_DIR}"
+        --test-command "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_CURRENT_BINARY_DIR}/cmake-consumer"
+          -C "$<CONFIG>" --output-on-failure
+    )
+  endif()
 
 endif() # LUACPP_BUILD_TESTS
 

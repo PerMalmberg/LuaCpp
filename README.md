@@ -58,7 +58,7 @@ Building this repository standalone produces three targets:
 
 | Target | Description |
 | --- | --- |
-| `lua_static` | Lua 5.5, compiled as C++ (see [LIFETIME.md](LIFETIME.md) for the exception-handling rationale). |
+| `luacpp_lua_static` | Lua 5.5, compiled as C++ (see [LIFETIME.md](LIFETIME.md) for the exception-handling rationale). |
 | `luacpp_example` | The feature-showcase executable built from `src/main.cpp` - run it to see every LuaCpp feature exercised end to end. |
 | `luacpp_tests` | The Catch2 test suite, registered with `ctest`. |
 
@@ -95,7 +95,7 @@ source instead of fetching it.)
 `LuaCpp::LuaCpp` is an interface target that bundles everything a consumer
 needs:
 
-- The compiled `lua_static` library and its include path (so `#include
+- The compiled `luacpp_lua_static` library and its include path (so `#include
   <lua.h>`-family headers resolve).
 - `src/`, so `#include "Lua.hpp"` resolves.
 - The C++17 requirement (`cxx_std_17`) and, on MSVC, the `/EHa` exception
@@ -107,7 +107,9 @@ LuaCpp's own `LUACPP_BUILD_EXAMPLES`/`LUACPP_BUILD_TESTS` options default to
 `OFF` in this scenario, so no Catch2 dependency, test binary, or sample
 executable is added to your build - and target names like `main`/`tests` in
 your own project won't collide with anything LuaCpp defines internally
-(its own targets are named `luacpp_example`/`luacpp_tests`).
+(its own targets are named `luacpp_example`/`luacpp_tests`). An existing
+`lua_static` target in your project is not reused; `LuaCpp::LuaCpp` links
+LuaCpp's own bridge-enabled Lua build.
 
 ### Manual / Non-CMake Integration
 
@@ -134,7 +136,7 @@ to trace back to the build configuration. Checklist:
    (running destructors correctly) instead of corrupting state. **Do not**
    define `LUA_USE_LONGJMP` - that forces the C `setjmp`/`longjmp` path
    instead, which this project intentionally does not use (see the comment
-   above the `lua_static` target in `CMakeLists.txt` for the full history).
+   above the `luacpp_lua_static` target in `CMakeLists.txt` for the full history).
 
 3. **Preserve C linkage for every Lua symbol.** Lua's headers
    (`lua.h`/`lauxlib.h`/`lualib.h`) do **not** wrap their own declarations in
@@ -218,7 +220,7 @@ to trace back to the build configuration. Checklist:
    `#include`d, wrapped in `extern "C"`, at the top of `Lua.hpp`).
 
 If anything here changes in a future Lua release, `CMakeLists.txt`'s
-`lua_static` target is the authoritative, always-up-to-date reference for
+`luacpp_lua_static` target is the authoritative, always-up-to-date reference for
 exactly how this project builds Lua - mirror it if in doubt.
 
 ## Quick Start
