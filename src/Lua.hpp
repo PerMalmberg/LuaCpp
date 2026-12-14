@@ -269,6 +269,11 @@ class Lua final
         *static_cast<Lua**>(lua_getextraspace(static_cast<lua_State*>(*this))) = this;
         lua_atpanic(*this, &Lua::panic);
         open_selected_libs(libs);
+        if(has_lib(libs, LuaLib::Base))
+        {
+            lua_pushcfunction(*this, &Lua::protected_rawset);
+            lua_setglobal(*this, "rawset");
+        }
         lua_pushcfunction(*this, &Lua::captured_print);
         lua_setglobal(*this, "print"); // default: print() output goes nowhere
         setup_global_protection_proxy();
@@ -1699,8 +1704,9 @@ class Lua final
     // single global read/write from Lua code, without exception - __index
     // transparently forwards reads to real_G; __newindex
     // (protected_newindex) rejects writes to any name in protected_globals
-    // and otherwise writes through to real_G. All C++-driven global writes
-    // (assign/register_global_func/close()/sandbox_deny) go through
+    // and otherwise writes through to real_G. rawset is wrapped to enforce
+    // the same rule while keeping the proxy empty. All C++-driven global
+    // writes (assign/register_global_func/close()/sandbox_deny) go through
     // write_real_global() instead of lua_setglobal(), bypassing the proxy
     // entirely - protection only ever blocks *script*-side writes, never
     // LuaCpp's own.
@@ -1744,8 +1750,34 @@ class Lua final
         lua_setfield(*this, -2, "__index"); // metatable.__index = real_G
         lua_pushcfunction(*this, &Lua::protected_newindex);
         lua_setfield(*this, -2, "__newindex"); // metatable.__newindex = protected_newindex
+        lua_pushliteral(*this, "LuaCpp protected globals");
+        lua_setfield(*this, -2, "__metatable"); // prevent setmetatable(_G, ...) from removing protection
         lua_setmetatable(*this, -2); // set metatable on proxy; pops metatable
+        lua_pushvalue(*this, -1);
+        write_real_global("_G"); // make _G refer to the protected proxy, not real_G
         lua_rawseti(*this, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS); // proxy becomes THE globals table; pops it
+    }
+
+    static bool is_protected_global_key(lua_State* L, Lua* self, int key_index)
+    {
+        if(!self || lua_type(L, key_index) != LUA_TSTRING)
+        {
+            return false;
+        }
+
+        std::size_t len = 0;
+        const char* key = lua_tolstring(L, key_index, &len);
+        return self->protected_globals.count(std::string(key, len)) > 0;
+    }
+
+    static int raise_protected_global_write(lua_State* L, Lua* self, int key_index)
+    {
+        std::size_t len = 0;
+        const char* key = lua_tolstring(L, key_index, &len);
+        const std::string name(key, len);
+        const auto msg = "attempt to modify protected global '" + name + "'";
+        self->log_error(msg);
+        return luaL_error(L, "%s", msg.c_str());
     }
 
     // __newindex metamethod for the globals proxy installed by
@@ -1757,17 +1789,9 @@ class Lua final
     {
         auto* self = *static_cast<Lua**>(lua_getextraspace(L));
 
-        if(self && lua_type(L, 2) == LUA_TSTRING)
+        if(is_protected_global_key(L, self, 2))
         {
-            std::size_t len = 0;
-            const char* key = lua_tolstring(L, 2, &len);
-            std::string name(key, len);
-            if(self->protected_globals.count(name) > 0)
-            {
-                auto msg = "attempt to modify protected global '" + name + "'";
-                self->log_error(msg);
-                return luaL_error(L, "%s", msg.c_str());
-            }
+            return raise_protected_global_write(L, self, 2);
         }
 
         lua_rawgetp(L, LUA_REGISTRYINDEX, real_globals_key()); // stack: [table, key, value, real_G]
@@ -1776,6 +1800,38 @@ class Lua final
         lua_rawset(L, -3); // real_G[key] = value
         lua_pop(L, 1); // pop real_G
         return 0;
+    }
+
+    static int protected_rawset(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 3);
+
+        auto* self = *static_cast<Lua**>(lua_getextraspace(L));
+        lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+        const bool is_global_proxy = lua_rawequal(L, 1, -1);
+        lua_pop(L, 1);
+
+        if(self && is_global_proxy)
+        {
+            if(is_protected_global_key(L, self, 2))
+            {
+                return raise_protected_global_write(L, self, 2);
+            }
+
+            lua_rawgetp(L, LUA_REGISTRYINDEX, real_globals_key());
+            lua_pushvalue(L, 2);
+            lua_pushvalue(L, 3);
+            lua_rawset(L, -3);
+            lua_pop(L, 1);
+        }
+        else
+        {
+            lua_rawset(L, 1);
+        }
+
+        lua_pushvalue(L, 1);
+        return 1;
     }
 
     // ---------------------------------------------------------------------------

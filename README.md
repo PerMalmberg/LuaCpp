@@ -1049,6 +1049,12 @@ lua.unprotect_global("count"); // opt this one back out - scripts may overwrite 
 Protection violations are also reported via [Error Logging](#error-logging)
 if enabled.
 
+When the Base library is enabled, LuaCpp routes `rawset` writes to the global
+environment through the same protection check; `rawset` on ordinary tables
+keeps its standard behavior. The Debug library can still bypass global and
+metatable protections through its registry and metatable APIs. Exclude
+`LuaLib::Debug` when scripts are untrusted.
+
 Methods registered via [`expose_method`](#expose_method)/
 [`expose_mutable_method`](#expose_mutable_method) are protected the same way,
 automatically, with no extra call needed:

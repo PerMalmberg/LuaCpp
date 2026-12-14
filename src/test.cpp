@@ -4224,6 +4224,53 @@ TEST_CASE("read-only globals: script cannot overwrite an assign()-registered glo
     REQUIRE(ok3);
 }
 
+TEST_CASE("read-only globals: rawset cannot overwrite protected globals", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    lua.assign("count", 10);
+
+    auto [ok, err] = lua.run_script("rawset(_ENV, 'count', 20)");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("protected global"));
+
+    auto [ok2, err2] = lua.run_script("assert(count == 10)");
+    REQUIRE(ok2);
+}
+
+TEST_CASE("read-only globals: _G references the protected proxy", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    lua.assign("count", 10);
+
+    auto [ok, err] = lua.run_script("_G.count = 20");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("protected global"));
+
+    auto [ok2, err2] = lua.run_script("assert(count == 10)");
+    REQUIRE(ok2);
+}
+
+TEST_CASE("read-only globals: rawset on ordinary tables retains Lua behavior", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    auto [ok, err] = lua.run_script("local t = {}\n"
+                                    "assert(rawset(t, 'value', 17) == t)\n"
+                                    "assert(t.value == 17)");
+    REQUIRE(ok);
+}
+
+TEST_CASE("read-only globals: protected proxy metatable cannot be replaced", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    lua.assign("count", 10);
+
+    auto [ok, err] = lua.run_script("setmetatable(_G, {})");
+    REQUIRE_FALSE(ok);
+
+    auto [ok2, err2] = lua.run_script("assert(count == 10)");
+    REQUIRE(ok2);
+}
+
 TEST_CASE("read-only globals: script cannot overwrite an expose_func-registered global", "[read-only-globals]")
 {
     Lua lua;
