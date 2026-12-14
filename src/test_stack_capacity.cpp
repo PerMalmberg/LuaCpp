@@ -26,6 +26,33 @@ TEST_CASE("call stack capacity: argument and result packs exceed Lua's minimum s
     REQUIRE(std::get<25>(result) == 23);
 }
 
+TEST_CASE("fixed Lua result counts respect the VM boundary", "[call][stack]")
+{
+    // Exercise the VM boundary without
+    // instantiating a C++ tuple with hundreds of elements.
+    const std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
+    REQUIRE(state);
+    auto* L = state.get();
+    int invocations = 0;
+    REQUIRE(lua_checkstack(L, 251));
+    lua_pushlightuserdata(L, &invocations);
+    lua_pushcclosure(
+    L,
+    [](lua_State* state)
+    {
+        ++*static_cast<int*>(lua_touserdata(state, lua_upvalueindex(1)));
+        lua_pushinteger(state, 42);
+        return 1;
+    },
+    1);
+
+    lua_call(L, 0, static_cast<int>(luacpp_detail::max_fixed_results));
+    REQUIRE(invocations == 1);
+    REQUIRE(lua_gettop(L) == 250);
+    REQUIRE(lua_tointeger(L, 1) == 42);
+    REQUIRE(lua_isnil(L, 250));
+}
+
 TEST_CASE("call stack capacity: nested values round-trip through an exposed function", "[call][stack]")
 {
     constexpr int depth = 24;

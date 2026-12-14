@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LuaLimits.hpp"
+
 #ifndef LUACPP_MAX_TABLE_READ_DEPTH
 #define LUACPP_MAX_TABLE_READ_DEPTH 64
 #endif
@@ -629,7 +631,8 @@ class Lua final
     // function's return values. Specifying fewer types than the function returns
     // is safe; Lua discards the extras. Specifying MORE types causes missing
     // stack slots to be nil, which fails read<T> and returns
-    // {false, "expected ..., got nil", ...}.
+    // {false, "expected ..., got nil", ...}. Counts above Lua's fixed-result
+    // limit are rejected at compile time.
     //
     // bool ReturnType: expects a native Lua boolean. Integers (even 0 or 1)
     //   fail the lua_isboolean check and produce a type error.
@@ -639,6 +642,9 @@ class Lua final
     template <typename... ReturnTypes, typename... Args>
     std::tuple<bool, std::string, ReturnTypes...> call(const char* func, Args&&... args)
     {
+        static_assert(sizeof...(ReturnTypes) <= luacpp_detail::max_fixed_results,
+                      "Lua::call supports at most 250 return values");
+        constexpr auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
         StackGuard guard(*this);
         try
         {
@@ -648,7 +654,6 @@ class Lua final
                               [&](lua_State* L)
                               {
                                   constexpr auto arg_count = static_cast<int>(sizeof...(Args));
-                                  constexpr auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
                                   reserve_stack(L, 1 + std::max(arg_count, ret_count));
                                   lua_getglobal(L, func);
                                   if(!lua_isfunction(L, TOP_OF_STACK))

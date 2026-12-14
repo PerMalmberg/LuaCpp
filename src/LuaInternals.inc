@@ -1,7 +1,11 @@
 #include <exception>
 
+#include "LuaLimits.hpp"
+
 namespace luacpp_detail
 {
+    static_assert(max_fixed_results == MAXRESULTS, "LuaCpp fixed-result limit must match Lua");
+
     using ProtectedFunction = void (*)(lua_State*, void*);
 
     struct ProtectedCall

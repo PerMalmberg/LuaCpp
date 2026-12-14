@@ -354,6 +354,8 @@ auto [ok3, err3, v] = lua.call<std::vector<int>>("range", 4);
 `ReturnTypes` must appear in the same left-to-right order as the Lua function's
 return values. Specifying fewer types than the function returns is safe - Lua
 discards the extras.
+Lua 5.5 supports up to 250 fixed results. Requests for more return types
+fail at compile time.
 
 Lua errors while preparing the arguments or reading results are reported the
 same way as errors from the called function.
