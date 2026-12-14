@@ -191,7 +191,7 @@ to trace back to the build configuration. Checklist:
 
 7. **Include `src/LuaInternals.inc` after the closing `extern "C"` brace**
    in the Lua unity translation unit. This builds the C++ bridge for
-   protected host-side operations against Lua's
+   protected host-side operations and coroutine hook updates against Lua's
    internal interfaces; it is not a standalone source file.
 
 8. **Add `src/` (this repository) to your include path** so `#include
@@ -897,9 +897,9 @@ An exception thrown by `cb` never aborts the running script - it is caught
 and reported via [Error Logging](#error-logging) instead. Reference captures
 in `cb` must not outlive the `Lua` instance; value captures are always safe.
 
-This shares a single internal `lua_sethook` installation with instruction
-counting/limit and the recursion depth cap, so enabling several of these
-features together composes safely.
+This shares one internal hook per Lua thread with instruction counting/limit
+and the recursion depth cap. Configuration changes apply to existing coroutines,
+and new coroutines inherit the current configuration.
 
 ---
 
@@ -982,7 +982,7 @@ auto [ok, err] = lua.run_script("while true do end");
 
 If both counting and a limit are active simultaneously, the smaller of the
 two requested periods is used for both, since Lua only supports a single
-count-period per state.
+count period per Lua thread. Each thread contributes to the same running count.
 
 ---
 

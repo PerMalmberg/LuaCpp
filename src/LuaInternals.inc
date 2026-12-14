@@ -41,4 +41,17 @@ namespace luacpp_detail
         }
         return APIstatus(status);
     }
+
+    void set_hooks(lua_State* L, lua_Hook hook, int mask, int count)
+    {
+        // Threads, including the main thread, are never moved off allgc.
+        // lua_sethook does not allocate or run Lua; the list stays stable.
+        for(GCObject* object = G(L)->allgc; object; object = object->next)
+        {
+            if(object->tt == LUA_VTHREAD)
+            {
+                lua_sethook(gco2th(object), hook, mask, count);
+            }
+        }
+    }
 } // namespace luacpp_detail

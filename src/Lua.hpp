@@ -26,6 +26,7 @@ extern "C"
 namespace luacpp_detail
 {
     int protected_call(lua_State* L, void (*function)(lua_State*, void*), void* context);
+    void set_hooks(lua_State* L, lua_Hook hook, int mask, int count);
 } // namespace luacpp_detail
 
 // Determines the C++ return type for a expose_func registration based on the number
@@ -327,8 +328,8 @@ class Lua final
     // Call tracing, output capture, error logging, and script-protection hooks
     //
     // All of these are backed by a single lua_sethook installation (Lua only
-    // allows one hook callback + mask per lua_State), merged and re-installed
-    // via refresh_hook_mask() whenever any one of them is (re)configured, so
+    // allows one hook callback + mask per Lua thread), merged and re-installed
+    // on every thread whenever any one of them is (re)configured, so
     // enabling several of them together composes safely instead of one
     // overwriting another's registration.
     // ---------------------------------------------------------------------------
@@ -1225,14 +1226,7 @@ class Lua final
             mask |= LUA_MASKCOUNT;
         }
 
-        if(mask == 0)
-        {
-            lua_sethook(*this, nullptr, 0, 0);
-        }
-        else
-        {
-            lua_sethook(*this, &Lua::master_hook, mask, hooks.count_period);
-        }
+        luacpp_detail::set_hooks(*this, mask == 0 ? nullptr : &Lua::master_hook, mask, hooks.count_period);
     }
 
     // Reports an internal LuaCpp problem (currently only: an exception thrown
@@ -1350,7 +1344,7 @@ class Lua final
                 // Otherwise set_instruction_limit() alone (without also calling
                 // enable_instruction_counting()) would never observe progress and an
                 // infinite loop would never be aborted.
-                hooks.instruction_count += static_cast<std::uint64_t>(hooks.count_period);
+                hooks.instruction_count += static_cast<std::uint64_t>(lua_gethookcount(L));
                 if(hooks.instruction_limit > 0 && hooks.instruction_count >= hooks.instruction_limit)
                 {
                     // Lua's luaL_error/lua_pushvfstring only understands its own small

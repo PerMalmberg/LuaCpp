@@ -3950,6 +3950,41 @@ TEST_CASE("instruction counting: disable_instruction_counting stops accumulation
     REQUIRE(lua.get_instruction_count() == count_after_first);
 }
 
+TEST_CASE("instruction counting follows hook changes on existing coroutines", "[instruction-counting][coroutine]")
+{
+    Lua lua(LuaLib::Base | LuaLib::Coroutine);
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        co = coroutine.create(function()
+            for step = 1, 3 do
+                local sum = 0
+                for i = 1, 600 do sum = sum + i end
+                coroutine.yield(sum)
+            end
+        end)
+        function step()
+            local ok, sum = coroutine.resume(co)
+            assert(ok and sum == 180300)
+        end
+    )")));
+
+    lua.enable_instruction_counting(17);
+    REQUIRE(std::get<0>(lua.call("step")));
+    const auto first = lua.get_instruction_count();
+    REQUIRE(first > 500);
+    REQUIRE(first % 17 == 0);
+
+    lua.enable_instruction_counting(41);
+    REQUIRE(std::get<0>(lua.call("step")));
+    const auto second = lua.get_instruction_count();
+    REQUIRE(second > first - 100);
+    REQUIRE(second < first + 100);
+    REQUIRE(second % 41 == 0);
+
+    lua.disable_instruction_counting();
+    REQUIRE(std::get<0>(lua.call("step")));
+    REQUIRE(lua.get_instruction_count() == second);
+}
+
 // ============================================================
 // instruction limit (protection)
 // ============================================================
