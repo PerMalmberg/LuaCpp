@@ -887,8 +887,8 @@ lua.sandbox_deny("load");
 ```
 
 `sandbox_deny("name")` nils a bare global; `sandbox_deny("parent.field")` nils
-one nested field without touching sibling entries. It is a silent no-op if
-the named parent doesn't exist or isn't a table (e.g. denying an `os.*` path
+one stored field without invoking metamethods or touching sibling entries.
+It is a silent no-op if the named parent doesn't exist or isn't a table (e.g. denying an `os.*` path
 when `LuaLib::Os` was never opened), so combining both mechanisms is always
 safe regardless of which one runs first.
 
@@ -1059,6 +1059,11 @@ auto [ok, err] = lua.run_script("t = {} for i=1,100000 do t[i] = i end");
 
 Limit breaches (and genuine system OOM) are also reported via
 [Error Logging](#error-logging) if enabled.
+
+If Lua cannot allocate while registering a C++ function, namespace, or method,
+the registration throws `std::runtime_error` without replacing the existing
+binding. `assign()` and `sandbox_deny()` also report Lua allocation failures
+through `std::runtime_error`.
 
 ---
 

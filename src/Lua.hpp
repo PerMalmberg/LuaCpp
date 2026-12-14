@@ -503,22 +503,26 @@ class Lua final
     // global name (e.g. "dofile") or exactly one dot-separated nesting level
     // (e.g. "os.execute"). Deeper paths are not supported.
     //
-    // If the named global (or the parent of a nested path) does not exist, or
-    // is not a table, this is a silent no-op rather than an error - so it is
+    // If the parent of a nested path does not exist or is not a table, this
+    // is a silent no-op rather than an error - so it is
     // safe to call sandbox_deny("os.execute") even when LuaLib::Os was never
     // opened at all; the two approaches compose without needing to be kept in
     // sync with each other.
     //
-    // LuaCpp does not ship a built-in denylist - callers decide exactly which
-    // names to remove for their own use case.
+    // Nested removal operates on stored fields, without invoking metamethods.
+    // LuaCpp does not ship a built-in denylist.
     void sandbox_deny(const std::string& dotted_path)
     {
-        StackGuard guard(*this);
         const auto dot = dotted_path.find('.');
         if(dot == std::string::npos)
         {
-            lua_pushnil(*this);
-            write_real_global(dotted_path.c_str()); // bypass protection - this is a trusted C++ call
+            checked_operation(
+            [&](lua_State* L)
+            {
+                reserve_stack(L, 1);
+                lua_pushnil(L);
+                write_real_global(dotted_path.c_str());
+            });
             protected_globals.erase(dotted_path); // no longer meaningful once nil'd
             return;
         }
@@ -526,16 +530,22 @@ class Lua final
         const auto parent_name = dotted_path.substr(0, dot);
         const auto field_name = dotted_path.substr(dot + 1);
 
-        lua_getglobal(*this, parent_name.c_str());
-        if(!lua_istable(*this, TOP_OF_STACK))
+        checked_operation(
+        [&](lua_State* L)
         {
-            lua_pop(*this, 1);
-            return;
-        }
-
-        lua_pushnil(*this);
-        lua_setfield(*this, -2, field_name.c_str());
-        lua_pop(*this, 1); // pop parent table
+            reserve_stack(L, 5);
+            lua_rawgetp(L, LUA_REGISTRYINDEX, real_globals_key());
+            lua_pushlstring(L, parent_name.data(), parent_name.size());
+            if(lua_rawget(L, -2) != LUA_TTABLE)
+            {
+                return;
+            }
+            const int parent = lua_gettop(L);
+            const int table = is_global_proxy(L, parent) ? parent - 1 : parent;
+            lua_pushlstring(L, field_name.data(), field_name.size());
+            lua_pushnil(L);
+            lua_rawset(L, table);
+        });
     }
 
     // Marks an existing Lua global as protected: subsequent script-side
@@ -610,26 +620,7 @@ class Lua final
     template <typename T>
     void assign(const char* name, const T& value)
     {
-        StackGuard guard(*this);
-        try
-        {
-            const auto status = protect_operation(guard.L,
-                                                  [&](lua_State* L)
-                                                  {
-                                                      push(L, decay_for_push(value));
-                                                      write_real_global(name);
-                                                  });
-            if(status != LUA_OK)
-            {
-                throw std::runtime_error(get_error_message(guard.L));
-            }
-        }
-        catch(const std::runtime_error& e)
-        {
-            log_error(e.what());
-            throw;
-        }
-        protected_globals.insert(name);
+        write_protected_global(name, [&](lua_State* L) { push(L, decay_for_push(value)); });
     }
 
     // Calls a named Lua global function and collects up to N typed return values.
@@ -875,11 +866,15 @@ class Lua final
     template <typename... Owners, typename... Entries>
     void expose_namespace(const char* module_name, std::tuple<std::shared_ptr<Owners>...> owners, Entries... entries)
     {
-        StackGuard guard(*this);
-        lua_newtable(*this); // stack: [table]
-        (register_module_entry(std::move(entries), owners), ...); // each leaves the table on top
-        write_real_global(module_name); // pops table; bypasses protection - trusted C++ call
-        protected_globals.insert(module_name); // protect it from script-side overwrite by default
+        CallableList pending;
+        write_protected_global(module_name,
+                               [&](lua_State* L)
+                               {
+                                   reserve_stack(L, 4);
+                                   lua_newtable(L);
+                                   (register_module_entry(L, std::move(entries), owners, pending), ...);
+                               });
+        registered_funcs.splice(registered_funcs.end(), pending);
     }
 
     // Registers a C++ callable as a named method on all Lua instances of StructType.
@@ -959,12 +954,8 @@ class Lua final
         static_assert(has_lua_fields<StructType>::value,
                       "expose_method: StructType must be registered with LUA_REGISTER_STRUCT");
 
-        StackGuard guard(*this);
-        auto wrapper = make_method_wrapper<StructType, ReturnTypes...>(std::move(func), std::move(owners));
-        std::shared_ptr<LuaFunc> fn(std::move(wrapper));
-        registered_funcs.push_back(fn);
-
-        add_method_to_registry<StructType>(*this, name, fn);
+        register_method<StructType>(name, make_method_wrapper<StructType, ReturnTypes...>(std::move(func),
+                                                                                          std::move(owners)));
     }
 
     // Registers a C++ callable as a named mutating method on all Lua instances of StructType.
@@ -1049,18 +1040,15 @@ class Lua final
         static_assert(has_lua_fields<StructType>::value,
                       "expose_mutable_method: StructType must be registered with LUA_REGISTER_STRUCT");
 
-        StackGuard guard(*this);
-        auto wrapper = make_mutable_method_wrapper<StructType, ReturnTypes...>(std::move(func), std::move(owners));
-        std::shared_ptr<LuaFunc> fn(std::move(wrapper));
-        registered_funcs.push_back(fn);
-
-        add_method_to_registry<StructType>(*this, name, fn);
+        register_method<StructType>(name, make_mutable_method_wrapper<StructType, ReturnTypes...>(std::move(func),
+                                                                                                  std::move(owners)));
     }
 
   private:
     using LuaCloser = std::function<void(lua_State*)>;
     using LuaStatePtr = std::unique_ptr<lua_State, LuaCloser>;
     using LuaFunc = std::function<int(lua_State*)>;
+    using CallableList = std::list<std::shared_ptr<LuaFunc>>;
 
     struct StackGuard
     {
@@ -1087,6 +1075,49 @@ class Lua final
         // that would show up in call tracing or count against recursion caps.
         return luacpp_detail::protected_call(
         L, [](lua_State* state, void* context) { (*static_cast<Operation*>(context))(state); }, &operation);
+    }
+
+    template <typename Operation>
+    void checked_operation(Operation&& operation)
+    {
+        StackGuard guard(*this);
+        try
+        {
+            if(protect_operation(guard.L, std::forward<Operation>(operation)) != LUA_OK)
+            {
+                throw std::runtime_error(get_error_message(guard.L));
+            }
+        }
+        catch(const std::runtime_error& e)
+        {
+            log_error(e.what());
+            throw;
+        }
+    }
+
+    template <typename PushValue>
+    void write_protected_global(const char* name, PushValue&& push_value)
+    {
+        const std::string key(name);
+        bool inserted = false;
+        try
+        {
+            checked_operation(
+            [&](lua_State* L)
+            {
+                push_value(L);
+                inserted = protected_globals.insert(key).second;
+                write_real_global(key.c_str());
+            });
+        }
+        catch(...)
+        {
+            if(inserted)
+            {
+                protected_globals.erase(key);
+            }
+            throw;
+        }
     }
 
     static void reserve_stack(lua_State* L, int slots)
@@ -1537,16 +1568,10 @@ class Lua final
     // global named `name` - see push_weak_upvalue for the rationale.
     void register_global_func(const char* name, std::unique_ptr<LuaFunc> wrapper)
     {
-        StackGuard guard(*this);
-        // Transfer ownership before touching the Lua stack so that an allocation
-        // failure leaves Lua's state untouched.
-        std::shared_ptr<LuaFunc> fn(std::move(wrapper));
-        registered_funcs.push_back(fn);
-
-        push_weak_upvalue(*this, fn);
-        lua_pushcclosure(*this, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT);
-        write_real_global(name); // bypass protection - this is a trusted C++ call
-        protected_globals.insert(name); // protect it from script-side overwrite by default
+        CallableList pending;
+        pending.emplace_back(std::move(wrapper));
+        write_protected_global(name, [&](lua_State* L) { push_callable(L, pending.back()); });
+        registered_funcs.splice(registered_funcs.end(), pending);
     }
 
     // Builds a wrapper closure for one LuaModuleFunc entry and stores it as a
@@ -1561,15 +1586,23 @@ class Lua final
     // protected_globals - only the module table as a
     // whole is (see expose_namespace()).
     template <typename... ReturnTypes, typename... Args, typename KeepAlive>
-    void register_module_entry(LuaModuleFunc<std::tuple<ReturnTypes...>, std::tuple<Args...>> entry,
-                               const KeepAlive& keep_alive)
+    static void register_module_entry(lua_State* L,
+                                      LuaModuleFunc<std::tuple<ReturnTypes...>, std::tuple<Args...>> entry,
+                                      const KeepAlive& keep_alive,
+                                      CallableList& pending)
     {
-        std::shared_ptr<LuaFunc> fn(make_func_wrapper<ReturnTypes...>(std::move(entry.func), keep_alive));
-        registered_funcs.push_back(fn);
+        pending.emplace_back(make_func_wrapper<ReturnTypes...>(std::move(entry.func), keep_alive));
+        push_callable(L, pending.back());
+        lua_setfield(L, -2, entry.name);
+    }
 
-        push_weak_upvalue(*this, fn); // stack: [table, upvalue]
-        lua_pushcclosure(*this, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT); // stack: [table, closure]
-        lua_setfield(*this, -2, entry.name); // table[entry.name] = closure; pops closure; table remains
+    template <typename T>
+    void register_method(const char* name, std::unique_ptr<LuaFunc> wrapper)
+    {
+        CallableList pending;
+        pending.emplace_back(std::move(wrapper));
+        checked_operation([&](lua_State* L) { add_method_to_registry<T>(L, name, pending.back()); });
+        registered_funcs.splice(registered_funcs.end(), pending);
     }
 
     // Builds the typed trampoline closure shared by both expose_method overloads.
@@ -1713,7 +1746,7 @@ class Lua final
     // a coroutine resumed after teardown - see LIFETIME.md item 5), calling it
     // observes an expired weak_ptr and raises a catchable Lua error instead of
     // dereferencing freed memory.
-    std::list<std::shared_ptr<LuaFunc>> registered_funcs;
+    CallableList registered_funcs;
 
     // Names that script-side writes are currently rejected for - see
     // protect_global/unprotect_global and setup_global_protection_proxy().
@@ -1774,12 +1807,12 @@ class Lua final
     // writes, only script-side ones.
     void write_real_global(const char* name)
     {
-        reserve_stack(*this, 1);
-        lua_rawgetp(*this, LUA_REGISTRYINDEX, real_globals_key()); // stack: [value, real_G]
-        lua_insert(*this, -2); // stack: [real_G, value]
-        lua_setfield(*this, -2, name); // real_G[name] = value; pops value; real_G has no
-                                       // metatable of its own, so this is effectively raw
-        lua_pop(*this, 1); // pop real_G
+        reserve_stack(*this, 2);
+        lua_rawgetp(*this, LUA_REGISTRYINDEX, real_globals_key());
+        lua_pushstring(*this, name);
+        lua_rotate(*this, -3, -1); // [value, real_G, key] -> [real_G, key, value]
+        lua_rawset(*this, -3);
+        lua_pop(*this, 1);
     }
 
     // Snapshots the current (real) globals table under a private registry
@@ -2343,15 +2376,28 @@ class Lua final
     // raises a catchable Lua error instead of dereferencing freed memory.
     static void push_weak_upvalue(lua_State* L, const std::shared_ptr<LuaFunc>& fn)
     {
-        void* mem = lua_newuserdatauv(L, sizeof(std::weak_ptr<LuaFunc>), 0);
-        new(mem) std::weak_ptr<LuaFunc>(fn);
-
-        if(luaL_newmetatable(L, "LuaCpp.WeakLuaFunc")) // created once per lua_State
+        static const char metatable_key = 0;
+        if(lua_rawgetp(L, LUA_REGISTRYINDEX, &metatable_key) == LUA_TNIL)
         {
+            lua_pop(L, 1);
+            lua_newtable(L);
             lua_pushcfunction(L, &Lua::weak_upvalue_gc);
             lua_setfield(L, -2, "__gc");
+            lua_pushvalue(L, -1);
+            lua_rawsetp(L, LUA_REGISTRYINDEX, &metatable_key);
         }
+
+        void* mem = lua_newuserdatauv(L, sizeof(std::weak_ptr<LuaFunc>), 0);
+        new(mem) std::weak_ptr<LuaFunc>(fn);
+        lua_insert(L, -2);
         lua_setmetatable(L, -2);
+    }
+
+    static void push_callable(lua_State* L, const std::shared_ptr<LuaFunc>& fn)
+    {
+        reserve_stack(L, 3);
+        push_weak_upvalue(L, fn);
+        lua_pushcclosure(L, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT);
     }
 
     // Returns a unique void* identifying type T in the Lua registry.
@@ -2371,10 +2417,10 @@ class Lua final
     template <typename T>
     static void add_method_to_registry(lua_State* L, const char* name, const std::shared_ptr<LuaFunc>& fn)
     {
-        lua_pushlightuserdata(L, const_cast<void*>(get_type_key<T>()));
-        lua_rawget(L, LUA_REGISTRYINDEX); // push metatable or nil
+        reserve_stack(L, 4);
+        const bool new_type = lua_rawgetp(L, LUA_REGISTRYINDEX, get_type_key<T>()) == LUA_TNIL;
 
-        if(lua_isnil(L, -1))
+        if(new_type)
         {
             lua_pop(L, 1);
 
@@ -2395,11 +2441,6 @@ class Lua final
             // scripts.
             lua_pushstring(L, typeid(T).name());
             lua_setfield(L, -2, "__metatable");
-
-            lua_pushlightuserdata(L, const_cast<void*>(get_type_key<T>()));
-            lua_pushvalue(L, -2); // duplicate metatable
-            lua_rawset(L, LUA_REGISTRYINDEX); // registry[type_key] = metatable
-            // stack: [metatable]
         }
         // stack: [metatable]
 
@@ -2410,26 +2451,27 @@ class Lua final
         // the same name would silently overwrite the first.  Throw instead so the
         // mistake is caught at registration time rather than producing mysterious
         // runtime behaviour.
-        lua_getfield(L, -1, name); // stack: [metatable, __index_table, existing_or_nil]
+        lua_pushstring(L, name);
+        lua_pushvalue(L, -1);
+        lua_rawget(L, -3); // stack: [metatable, __index_table, key, existing_or_nil]
         const bool duplicate = !lua_isnil(L, -1);
-        lua_pop(L, 1); // stack: [metatable, __index_table]
+        lua_pop(L, 1);
         if(duplicate)
         {
-            lua_pop(L, 2); // restore stack balance before throwing
-            auto msg = std::string("method '") + name + "' is already registered on this type";
-            auto* self = *static_cast<Lua**>(lua_getextraspace(L));
-            if(self)
-            {
-                self->log_error(msg);
-            }
-            throw std::runtime_error(msg);
+            throw std::runtime_error(std::string("method '") + name + "' is already registered on this type");
         }
 
-        push_weak_upvalue(L, fn);
-        lua_pushcclosure(L, &Lua::trampoline, WEAK_FUNC_UPVALUE_COUNT); // stack: [metatable, __index_table, closure]
-        lua_setfield(L, -2, name); // __index_table[name] = closure
-
-        lua_pop(L, 2); // pop __index_table and metatable
+        push_callable(L, fn);
+        lua_rawset(L, -3); // __index_table[name] = closure
+        lua_pop(L, 1);
+        if(new_type)
+        {
+            lua_rawsetp(L, LUA_REGISTRYINDEX, get_type_key<T>());
+        }
+        else
+        {
+            lua_pop(L, 1);
+        }
     }
 
     // Attaches T's method metatable (if any) to the table currently on top of the

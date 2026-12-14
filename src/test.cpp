@@ -4319,6 +4319,56 @@ TEST_CASE("memory limit: Lua instance remains usable after a memory-limit error"
     REQUIRE(ok2);
 }
 
+TEST_CASE("memory limit: failed registrations leave bindings unchanged", "[memory-limit]")
+{
+    Lua lua;
+    const std::function<int()> old_value = [] { return 1; };
+    const std::function<int()> new_value = [] { return 2; };
+    const std::function<int(Point)> get_x = [](Point p) { return p.x; };
+    const std::function<void(Point&)> reset = [](Point& p) { p.x = 0; };
+    const auto expose_module = [&](const auto& fn)
+    { lua.expose_namespace("sample", lua_module_func<int>("value", fn)); };
+    lua.expose_func<int>("value", old_value);
+    expose_module(old_value);
+
+    const auto oom = Catch::Matchers::ContainsSubstring("not enough memory");
+    lua.set_memory_limit(1);
+    CHECK_THROWS_WITH(lua.expose_func<int>("value", new_value), oom);
+    CHECK_THROWS_WITH(expose_module(new_value), oom);
+    CHECK_THROWS_WITH((lua.expose_method<Point, int>("get_x", get_x)), oom);
+    CHECK_THROWS_WITH(lua.expose_mutable_method<Point>("reset", reset), oom);
+    lua.clear_memory_limit();
+
+    lua.assign("before", Point{3, 4});
+    REQUIRE(
+    std::get<0>(lua.run_script("assert(value() == 1 and sample.value() == 1 and getmetatable(before) == nil)")));
+
+    lua.expose_func<int>("value", new_value);
+    expose_module(new_value);
+    lua.expose_method<Point, int>("get_x", get_x);
+    lua.expose_mutable_method<Point>("reset", reset);
+    lua.assign("after", Point{3, 4});
+    REQUIRE(std::get<0>(lua.run_script("assert(value() == 2 and sample.value() == 2 and after:get_x() == 3)\n"
+                                       "after:reset()\n"
+                                       "assert(after:get_x() == 0)")));
+}
+
+TEST_CASE("sandboxing: nested removal does not invoke table metamethods", "[sandboxing]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script(R"(
+        writes = 0
+        sample = setmetatable({remove = 1, keep = 2}, {
+            __newindex = function() writes = writes + 1 end
+        })
+    )")));
+    lua.sandbox_deny("sample.absent");
+    lua.sandbox_deny("sample.remove");
+    REQUIRE(std::get<0>(lua.run_script("assert(sample.remove == nil and sample.keep == 2 and writes == 0)")));
+    lua.sandbox_deny("_G.sample");
+    REQUIRE(std::get<0>(lua.run_script("assert(sample == nil and writes == 0)")));
+}
+
 TEST_CASE("sandboxing: default Lua() constructor still opens every library", "[sandboxing]")
 {
     Lua lua;
