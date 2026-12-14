@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 
 #include "Lua.hpp"
 #include "test_lua_include.hpp"
@@ -21,13 +23,21 @@ struct LogicErrorAllocator
     {
     }
 
-    T* allocate(std::size_t)
+    T* allocate(std::size_t count)
     {
-        throw std::logic_error("allocator failure");
+        if constexpr(std::is_same_v<T, int>)
+        {
+            throw std::logic_error("allocator failure");
+        }
+        else
+        {
+            return std::allocator<T>{}.allocate(count);
+        }
     }
 
-    void deallocate(T*, std::size_t) noexcept
+    void deallocate(T* ptr, std::size_t count) noexcept
     {
+        std::allocator<T>{}.deallocate(ptr, count);
     }
 
     template <typename U>
