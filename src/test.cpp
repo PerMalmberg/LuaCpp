@@ -3,6 +3,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 
 #include "Lua.hpp"
@@ -3156,6 +3157,57 @@ TEST_CASE("call: errors during struct result conversion are reported", "[call][s
     REQUIRE(again_ok);
     REQUIRE(recovered.x == 3);
     REQUIRE(recovered.y == 4);
+}
+
+TEST_CASE("integer conversion: typed results preserve bounds and reject narrowing", "[call][type]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function echo(value) return value end")));
+    auto minimum = lua.call<std::int8_t>("echo", -128);
+    auto maximum = lua.call<std::uint8_t>("echo", 255);
+    REQUIRE(std::get<0>(minimum));
+    REQUIRE(std::get<2>(minimum) == -128);
+    REQUIRE(std::get<0>(maximum));
+    REQUIRE(std::get<2>(maximum) == 255);
+
+    auto negative_unsigned = lua.call<std::uint8_t>("echo", -1);
+    auto oversize_signed = lua.call<std::int8_t>("echo", 128);
+    REQUIRE_FALSE(std::get<0>(negative_unsigned));
+    REQUIRE_THAT(std::get<1>(negative_unsigned), Catch::Matchers::ContainsSubstring("out of range"));
+    REQUIRE_FALSE(std::get<0>(oversize_signed));
+    REQUIRE_THAT(std::get<1>(oversize_signed), Catch::Matchers::ContainsSubstring("out of range"));
+}
+
+TEST_CASE("integer conversion: exposed functions reject out-of-range arguments", "[expose_func][type]")
+{
+    Lua lua;
+    int observed = -1;
+    lua.expose_func("accept_byte", std::function<void(std::uint8_t)>([&](std::uint8_t value) { observed = value; }));
+    auto [ok, err] = lua.run_script("accept_byte(256)");
+    REQUIRE_FALSE(ok);
+    REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("out of range"));
+    REQUIRE(observed == -1);
+    REQUIRE(std::get<0>(lua.run_script("accept_byte(255)")));
+    REQUIRE(observed == 255);
+}
+
+TEST_CASE("integer conversion: pushes reject integers outside Lua's range", "[call][assign][type]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function echo(value) return value end")));
+    const auto max_lua = static_cast<std::uint64_t>(std::numeric_limits<lua_Integer>::max());
+    const auto too_big = max_lua + 1;
+    auto valid = lua.call<std::uint64_t>("echo", max_lua);
+    REQUIRE(std::get<0>(valid));
+    REQUIRE(std::get<2>(valid) == max_lua);
+
+    auto invalid = lua.call<std::uint64_t>("echo", too_big);
+    REQUIRE_FALSE(std::get<0>(invalid));
+    REQUIRE_THAT(std::get<1>(invalid), Catch::Matchers::ContainsSubstring("out of range"));
+    lua.assign("saved", std::vector<std::uint64_t>{max_lua});
+    REQUIRE_THROWS_WITH(lua.assign("saved", std::vector<std::uint64_t>{max_lua, too_big}),
+                        "C++ integer is out of range for Lua");
+    REQUIRE(std::get<0>(lua.run_script("assert(#saved == 1 and saved[1] == math.maxinteger)")));
 }
 
 TEST_CASE("run_script: scripts that return values run successfully", "[run_script]")

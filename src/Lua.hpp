@@ -11,6 +11,7 @@ extern "C"
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -19,6 +20,7 @@ extern "C"
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
@@ -1940,6 +1942,28 @@ class Lua final
     // expose_func closures that only have a bare lua_State *.
     // ---------------------------------------------------------------------------
 
+    template <typename To, typename From>
+    static bool integer_fits(From value)
+    {
+        if constexpr(std::is_signed_v<From> && !std::is_signed_v<To>)
+        {
+            return value >= 0 && integer_fits<To>(static_cast<std::make_unsigned_t<From>>(value));
+        }
+        else if constexpr(std::numeric_limits<To>::digits >= std::numeric_limits<From>::digits)
+        {
+            return true;
+        }
+        else if constexpr(std::is_signed_v<From>)
+        {
+            return value >= static_cast<From>(std::numeric_limits<To>::min()) &&
+                   value <= static_cast<From>(std::numeric_limits<To>::max());
+        }
+        else
+        {
+            return value <= static_cast<From>(std::numeric_limits<To>::max());
+        }
+    }
+
     template <typename T>
     static T read(lua_State* L, int index)
     {
@@ -1961,7 +1985,12 @@ class Lua final
             {
                 throw std::runtime_error("expected integer, got " + actual);
             }
-            return static_cast<T>(lua_tointeger(L, index));
+            const auto value = lua_tointeger(L, index);
+            if(!integer_fits<T>(value))
+            {
+                throw std::runtime_error("Lua integer is out of range for the requested C++ type");
+            }
+            return static_cast<T>(value);
         }
         else if constexpr(std::is_floating_point_v<T>)
         {
@@ -2071,6 +2100,10 @@ class Lua final
         }
         else if constexpr(std::is_integral_v<T>)
         {
+            if(!integer_fits<lua_Integer>(value))
+            {
+                throw std::runtime_error("C++ integer is out of range for Lua");
+            }
             lua_pushinteger(L, static_cast<lua_Integer>(value));
         }
         else if constexpr(std::is_floating_point_v<T>)

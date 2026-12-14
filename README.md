@@ -246,6 +246,10 @@ Containers can be nested (`std::vector<std::vector<int>>`,
 `std::map<std::string, std::vector<int>>`) and can contain registered structs,
 without any extra registration.
 
+Integer conversions reject values outside the destination type's range.
+`call()` and Lua-invoked C++ bindings report a conversion error;
+`assign()` throws `std::runtime_error` and leaves the previous value unchanged.
+
 ## API
 
 ### run_script
