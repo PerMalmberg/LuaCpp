@@ -74,6 +74,7 @@ by default, avoiding target-name collisions and unnecessary dependencies.
 | `LUACPP_BUILD_EXAMPLES` | `ON` when top-level, else `OFF` | Build the `luacpp_example` sample executable. |
 | `LUACPP_BUILD_TESTS` | `ON` when top-level, else `OFF` | Fetch Catch2 and build/register the `luacpp_tests` test suite. |
 | `LUACPP_ENABLE_ASAN` | `ON` when top-level, else `OFF` | Enable AddressSanitizer for `luacpp_tests` (non-MSVC only). |
+| `LUACPP_ENABLE_API_CHECKS` | `OFF` | Enable Lua C API assertions, including in Release builds. |
 
 ## Using LuaCpp in Your Own Project
 

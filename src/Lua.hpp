@@ -681,6 +681,7 @@ class Lua final
                               {
                                   constexpr auto arg_count = static_cast<int>(sizeof...(Args));
                                   constexpr auto ret_count = static_cast<int>(sizeof...(ReturnTypes));
+                                  reserve_stack(L, 1 + std::max(arg_count, ret_count));
                                   lua_getglobal(L, func);
                                   if(!lua_isfunction(L, TOP_OF_STACK))
                                   {
@@ -1104,6 +1105,14 @@ class Lua final
         // that would show up in call tracing or count against recursion caps.
         return luacpp_detail::protected_call(
         L, [](lua_State* state, void* context) { (*static_cast<Operation*>(context))(state); }, &operation);
+    }
+
+    static void reserve_stack(lua_State* L, int slots)
+    {
+        if(!lua_checkstack(L, slots))
+        {
+            throw std::runtime_error("insufficient Lua stack space");
+        }
     }
 
     // Default LUA_MASKCOUNT period (in Lua VM instructions) used by both
@@ -1795,6 +1804,7 @@ class Lua final
     // writes, only script-side ones.
     void write_real_global(const char* name)
     {
+        reserve_stack(*this, 1);
         lua_rawgetp(*this, LUA_REGISTRYINDEX, real_globals_key()); // stack: [value, real_G]
         lua_insert(*this, -2); // stack: [real_G, value]
         lua_setfield(*this, -2, name); // real_G[name] = value; pops value; real_G has no
@@ -2024,6 +2034,7 @@ class Lua final
             // If a registered field is absent from the Lua table, lua_getfield
             // returns nil and read<Member> will throw a type error. All registered
             // fields must be present and correctly typed in the Lua table.
+            reserve_stack(L, 1);
             T result{};
             std::apply([&](const auto&... fields) { (read_struct_field(L, index, result, fields), ...); },
                        LuaFields<T>::value);
@@ -2036,6 +2047,7 @@ class Lua final
                 throw std::runtime_error("expected table, got " + actual);
             }
 
+            reserve_stack(L, 1);
             T result;
             const lua_Integer len = static_cast<lua_Integer>(lua_rawlen(L, index));
             result.reserve(static_cast<std::size_t>(len));
@@ -2054,6 +2066,7 @@ class Lua final
                 throw std::runtime_error("expected table, got " + actual);
             }
 
+            reserve_stack(L, 3);
             T result;
             const int abs_idx = lua_absindex(L, index);
             lua_pushnil(L); // first key for lua_next
@@ -2080,6 +2093,7 @@ class Lua final
     template <typename T>
     static void push(lua_State* L, const T& value)
     {
+        reserve_stack(L, 2);
         if constexpr(std::is_same_v<T, bool>)
         {
             lua_pushboolean(L, value ? 1 : 0);
@@ -2161,6 +2175,7 @@ class Lua final
     template <typename Tuple, std::size_t... Is>
     static void push_results(lua_State* L, const Tuple& t, std::index_sequence<Is...>)
     {
+        reserve_stack(L, static_cast<int>(sizeof...(Is)));
         (push(L, std::get<Is>(t)), ...);
     }
 
