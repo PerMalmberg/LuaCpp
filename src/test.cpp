@@ -3926,6 +3926,39 @@ TEST_CASE("recursion depth cap: deep recursion is aborted with a catchable error
     REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("recursion depth limit"));
 }
 
+TEST_CASE("recursion depth cap: tail calls do not accumulate depth", "[recursion-depth-cap]")
+{
+    Lua lua;
+    lua.set_recursion_depth_cap(20);
+    REQUIRE(std::get<0>(lua.run_script("function tail_recurse(n)\n"
+                                       "  if n <= 0 then return 42 end\n"
+                                       "  return tail_recurse(n - 1)\n"
+                                       "end")));
+
+    auto [ok, err, result] = lua.call<int>("tail_recurse", 1000);
+    REQUIRE(ok);
+    REQUIRE(result == 42);
+}
+
+TEST_CASE("recursion depth cap: state remains usable after a depth error", "[recursion-depth-cap]")
+{
+    Lua lua;
+    lua.set_recursion_depth_cap(20);
+    REQUIRE(std::get<0>(lua.run_script("function recurse(n)\n"
+                                       "  if n <= 0 then return 0 end\n"
+                                       "  return recurse(n - 1) + 1\n"
+                                       "end\n"
+                                       "function shallow() return 7 end")));
+
+    auto [failed, error, ignored] = lua.call<int>("recurse", 100);
+    REQUIRE_FALSE(failed);
+    REQUIRE_THAT(error, Catch::Matchers::ContainsSubstring("recursion depth limit"));
+
+    auto [ok, err, result] = lua.call<int>("shallow");
+    REQUIRE(ok);
+    REQUIRE(result == 7);
+}
+
 TEST_CASE("recursion depth cap: scripts under the cap are unaffected", "[recursion-depth-cap]")
 {
     Lua lua;

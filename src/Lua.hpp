@@ -465,8 +465,9 @@ class Lua final
     }
 
     // Enables the recursion-depth-cap protection: once the Lua call stack
-    // depth (tracked via LUA_MASKCALL/LUA_MASKRET) exceeds `max_depth`, the
-    // next call raises a catchable Lua error instead of recursing further.
+    // depth exceeds `max_depth`, the next call raises a catchable Lua error
+    // instead of recursing further. Depth is derived from the active Lua
+    // frames, so tail calls and error unwinding cannot leave stale depth state.
     void set_recursion_depth_cap(int max_depth)
     {
         hooks.max_depth = max_depth;
@@ -1083,10 +1084,6 @@ class Lua final
         // Recursion depth cap (protection) - 0 unambiguously means "no cap set".
         int max_depth = 0;
 
-        // Shared call-depth bookkeeping used by both call tracing and the
-        // recursion depth cap; not itself a feature flag.
-        int call_depth = 0;
-
         // Shared LUA_MASKCOUNT period between instruction counting and the
         // instruction limit, since lua_sethook only accepts a single count
         // period per lua_State. See update_count_period().
@@ -1237,6 +1234,17 @@ class Lua final
         return ar->name ? std::string(ar->name) : std::string("?");
     }
 
+    static int get_call_depth(lua_State* L)
+    {
+        lua_Debug ar;
+        int depth = 0;
+        while(lua_getstack(L, depth, &ar))
+        {
+            ++depth;
+        }
+        return depth;
+    }
+
     // Single lua_sethook callback shared by call tracing, instruction counting,
     // the instruction limit, and the recursion depth cap. Recovers the owning
     // Lua instance via lua_getextraspace (set once in the constructor) and
@@ -1257,12 +1265,12 @@ class Lua final
             case LUA_HOOKCALL:
             case LUA_HOOKTAILCALL:
             {
-                ++hooks.call_depth;
+                const int depth = get_call_depth(L);
                 if(hooks.trace_callback)
                 {
                     try
                     {
-                        hooks.trace_callback(LuaCallTraceEvent{get_call_name(L, ar), true, hooks.call_depth});
+                        hooks.trace_callback(LuaCallTraceEvent{get_call_name(L, ar), true, depth});
                     }
                     catch(const std::exception& e)
                     {
@@ -1273,7 +1281,7 @@ class Lua final
                         log_error("unknown non-std::exception thrown");
                     }
                 }
-                if(hooks.max_depth > 0 && hooks.call_depth > hooks.max_depth)
+                if(hooks.max_depth > 0 && depth > hooks.max_depth)
                 {
                     luaL_error(L, "recursion depth limit exceeded (%d)", hooks.max_depth);
                 }
@@ -1285,7 +1293,7 @@ class Lua final
                 {
                     try
                     {
-                        hooks.trace_callback(LuaCallTraceEvent{get_call_name(L, ar), false, hooks.call_depth});
+                        hooks.trace_callback(LuaCallTraceEvent{get_call_name(L, ar), false, get_call_depth(L)});
                     }
                     catch(const std::exception& e)
                     {
@@ -1296,7 +1304,6 @@ class Lua final
                         log_error("unknown non-std::exception thrown");
                     }
                 }
-                --hooks.call_depth;
                 break;
             }
             case LUA_HOOKCOUNT:
