@@ -1051,9 +1051,11 @@ if enabled.
 
 When the Base library is enabled, LuaCpp routes `rawset` writes to the global
 environment through the same protection check; `rawset` on ordinary tables
-keeps its standard behavior. The Debug library can still bypass global and
-metatable protections through its registry and metatable APIs. Exclude
-`LuaLib::Debug` when scripts are untrusted.
+keeps its standard behavior. `rawget`, `next`, and `pairs` preserve reads and
+iteration through `_G`; iteration uses the protected proxy as its state rather
+than exposing the backing globals table. The Debug library can still bypass
+global and metatable protections through its registry and metatable APIs.
+Exclude `LuaLib::Debug` when scripts are untrusted.
 
 Methods registered via [`expose_method`](#expose_method)/
 [`expose_mutable_method`](#expose_mutable_method) are protected the same way,

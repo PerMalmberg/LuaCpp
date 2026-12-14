@@ -2,9 +2,46 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <cstddef>
 #include <stdexcept>
 
 #include "Lua.hpp"
+
+template <typename T>
+struct LogicErrorAllocator
+{
+    using value_type = T;
+
+    LogicErrorAllocator() noexcept = default;
+
+    template <typename U>
+    LogicErrorAllocator(const LogicErrorAllocator<U>&) noexcept
+    {
+    }
+
+    T* allocate(std::size_t)
+    {
+        throw std::logic_error("allocator failure");
+    }
+
+    void deallocate(T*, std::size_t) noexcept
+    {
+    }
+
+    template <typename U>
+    bool operator==(const LogicErrorAllocator<U>&) const noexcept
+    {
+        return true;
+    }
+
+    template <typename U>
+    bool operator!=(const LogicErrorAllocator<U>&) const noexcept
+    {
+        return false;
+    }
+};
+
+using LogicErrorVector = std::vector<int, LogicErrorAllocator<int>>;
 
 // ============================================================
 // run_script
@@ -1041,6 +1078,35 @@ TEST_CASE("call stack hygiene: malformed struct and vector results do not retain
 
     REQUIRE(vector_calls_failed);
     REQUIRE(struct_calls_failed);
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect')")));
+    REQUIRE(lua.get_memory_usage() < memory_before + 32 * 1024);
+}
+
+TEST_CASE("call stack hygiene: non-runtime conversion exceptions restore the stack", "[call][stack]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function allocate_vector() return {1} end\n"
+                                       "function good() return 7 end")));
+    REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect')")));
+    const auto memory_before = lua.get_memory_usage();
+
+    bool all_calls_threw = true;
+    for(int i = 0; i < 1000; ++i)
+    {
+        try
+        {
+            (void)lua.call<LogicErrorVector>("allocate_vector");
+            all_calls_threw = false;
+        }
+        catch(const std::logic_error&)
+        {
+        }
+    }
+
+    REQUIRE(all_calls_threw);
+    auto [ok, err, result] = lua.call<int>("good");
+    REQUIRE(ok);
+    REQUIRE(result == 7);
     REQUIRE(std::get<0>(lua.run_script("collectgarbage('collect')")));
     REQUIRE(lua.get_memory_usage() < memory_before + 32 * 1024);
 }
@@ -4310,7 +4376,29 @@ TEST_CASE("read-only globals: rawset on ordinary tables retains Lua behavior", "
     Lua lua(LuaLib::Base);
     auto [ok, err] = lua.run_script("local t = {}\n"
                                     "assert(rawset(t, 'value', 17) == t)\n"
-                                    "assert(t.value == 17)");
+                                    "assert(t.value == 17)\n"
+                                    "assert(rawget(t, 'value') == 17)\n"
+                                    "local key, value = next(t)\n"
+                                    "assert(key == 'value' and value == 17)");
+    REQUIRE(ok);
+}
+
+TEST_CASE("read-only globals: rawget and iteration preserve _G reads without exposing real_G", "[read-only-globals]")
+{
+    Lua lua(LuaLib::Base);
+    lua.assign("count", 10);
+
+    auto [ok, err] = lua.run_script("assert(rawget(_G, 'count') == 10)\n"
+                                    "assert(rawget(_G, 'assert') == assert)\n"
+                                    "local key, value = next(_G)\n"
+                                    "assert(key ~= nil and value ~= nil)\n"
+                                    "local iterator, state = pairs(_G)\n"
+                                    "assert(state == _G)\n"
+                                    "local found_count = false\n"
+                                    "for name, global in pairs(_G) do\n"
+                                    "  if name == 'count' and global == 10 then found_count = true end\n"
+                                    "end\n"
+                                    "assert(found_count)");
     REQUIRE(ok);
 }
 

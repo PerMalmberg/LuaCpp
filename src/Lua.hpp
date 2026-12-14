@@ -273,6 +273,10 @@ class Lua final
         {
             lua_pushcfunction(*this, &Lua::protected_rawset);
             lua_setglobal(*this, "rawset");
+            lua_pushcfunction(*this, &Lua::protected_rawget);
+            lua_setglobal(*this, "rawget");
+            lua_pushcfunction(*this, &Lua::protected_next);
+            lua_setglobal(*this, "next");
         }
         lua_pushcfunction(*this, &Lua::captured_print);
         lua_setglobal(*this, "print"); // default: print() output goes nowhere
@@ -639,11 +643,19 @@ class Lua final
     template <typename... ReturnTypes, typename... Args>
     std::tuple<bool, std::string, ReturnTypes...> call(const char* func, Args&&... args)
     {
-        const int stack_base = lua_gettop(*this);
+        struct StackGuard
+        {
+            lua_State* L;
+            int top;
+            ~StackGuard()
+            {
+                lua_settop(L, top);
+            }
+        } stack_guard{state.get(), lua_gettop(*this)};
+
         lua_getglobal(*this, func);
         if(!lua_isfunction(*this, TOP_OF_STACK))
         {
-            lua_settop(*this, stack_base);
             auto msg = "Not a function: " + std::string(func);
             log_error(msg);
             return {false, std::move(msg), ReturnTypes{}...};
@@ -666,12 +678,10 @@ class Lua final
         try
         {
             auto ret = collect<ReturnTypes...>(std::make_index_sequence<sizeof...(ReturnTypes)>{});
-            lua_settop(*this, stack_base);
             return std::tuple_cat(std::make_tuple(true, std::string{}), std::move(ret));
         }
         catch(const std::runtime_error& e)
         {
-            lua_settop(*this, stack_base);
             log_error(e.what());
             return {false, e.what(), ReturnTypes{}...};
         }
@@ -1718,7 +1728,9 @@ class Lua final
     // writes (assign/register_global_func/close()/sandbox_deny) go through
     // write_real_global() instead of lua_setglobal(), bypassing the proxy
     // entirely - protection only ever blocks *script*-side writes, never
-    // LuaCpp's own.
+    // LuaCpp's own. rawget and next map reads from the proxy to real_G, while
+    // pairs returns the proxy itself as iterator state so real_G never escapes
+    // to the script.
     // ---------------------------------------------------------------------------
 
     // Stable registry key under which the real globals table is stashed once
@@ -1761,10 +1773,20 @@ class Lua final
         lua_setfield(*this, -2, "__newindex"); // metatable.__newindex = protected_newindex
         lua_pushliteral(*this, "LuaCpp protected globals");
         lua_setfield(*this, -2, "__metatable"); // prevent setmetatable(_G, ...) from removing protection
+        lua_pushcfunction(*this, &Lua::protected_pairs);
+        lua_setfield(*this, -2, "__pairs");
         lua_setmetatable(*this, -2); // set metatable on proxy; pops metatable
         lua_pushvalue(*this, -1);
         write_real_global("_G"); // make _G refer to the protected proxy, not real_G
         lua_rawseti(*this, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS); // proxy becomes THE globals table; pops it
+    }
+
+    static bool is_global_proxy(lua_State* L, int index)
+    {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+        const bool matches = lua_rawequal(L, index, -1);
+        lua_pop(L, 1);
+        return matches;
     }
 
     static bool is_protected_global_key(lua_State* L, Lua* self, int key_index)
@@ -1817,11 +1839,7 @@ class Lua final
         lua_settop(L, 3);
 
         auto* self = *static_cast<Lua**>(lua_getextraspace(L));
-        lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
-        const bool is_global_proxy = lua_rawequal(L, 1, -1);
-        lua_pop(L, 1);
-
-        if(self && is_global_proxy)
+        if(self && is_global_proxy(L, 1))
         {
             if(is_protected_global_key(L, self, 2))
             {
@@ -1841,6 +1859,51 @@ class Lua final
 
         lua_pushvalue(L, 1);
         return 1;
+    }
+
+    static int protected_rawget(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 2);
+
+        if(is_global_proxy(L, 1))
+        {
+            lua_rawgetp(L, LUA_REGISTRYINDEX, real_globals_key());
+            lua_pushvalue(L, 2);
+            lua_rawget(L, -2);
+        }
+        else
+        {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, 1);
+        }
+        return 1;
+    }
+
+    static int protected_next(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_settop(L, 2);
+
+        if(is_global_proxy(L, 1))
+        {
+            lua_rawgetp(L, LUA_REGISTRYINDEX, real_globals_key());
+            lua_pushvalue(L, 2);
+            if(lua_next(L, -2))
+            {
+                return 2;
+            }
+            return 0;
+        }
+        return lua_next(L, 1) ? 2 : 0;
+    }
+
+    static int protected_pairs(lua_State* L)
+    {
+        lua_pushcfunction(L, &Lua::protected_next);
+        lua_pushvalue(L, 1);
+        lua_pushnil(L);
+        return 3;
     }
 
     // ---------------------------------------------------------------------------
