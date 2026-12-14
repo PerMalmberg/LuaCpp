@@ -164,7 +164,8 @@ if(NOT TARGET lua_static)
     # sources once they are compiled as C++, because GCC's flow analysis for
     # unions/structs differs between the two languages. Downgrade it to a
     # warning instead of disabling -Werror for the rest of the target.
-    target_compile_options(lua_static PRIVATE -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized)
+    target_compile_options(lua_static PRIVATE -O2 -Wall -Wextra -Werror
+      $<$<CXX_COMPILER_ID:GNU>:-Wno-error=maybe-uninitialized>)
     target_compile_definitions(lua_static PRIVATE LUA_USE_LINUX)
     target_link_libraries(lua_static PUBLIC m dl)
   endif()

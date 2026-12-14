@@ -182,8 +182,8 @@ to trace back to the build configuration. Checklist:
      (GCC's flow analysis for unions/structs differs between C and C++);
      downgrade with `-Wno-error=maybe-uninitialized` rather than disabling
      `-Werror` entirely.
-   - AppleClang: the equivalent warning is spelled `-Wno-error=uninitialized`
-     instead (Clang has no `-Wmaybe-uninitialized` flag).
+   - AppleClang: the equivalent warning is spelled `-Wno-error=uninitialized`.
+     Do not pass GCC's `-Wmaybe-uninitialized` flag to any Clang build.
    - MSVC with `/EHa`: expect `C4297` ("function assumed not to throw...")
      on a couple of `extern "C"` functions in `ldo.c` - Lua throws a C++
      exception across an `extern "C"` boundary by design; this is a warning,
