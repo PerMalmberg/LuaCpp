@@ -2153,7 +2153,10 @@ class Lua final
                 lua_pop(L, 1); // pop key copy
                 auto val = read<typename T::mapped_type>(L, -1, &path);
                 lua_pop(L, 1); // pop value; leave original key for next iteration
-                result.emplace(std::move(key), std::move(val));
+                if(!result.emplace(std::move(key), std::move(val)).second)
+                {
+                    throw std::runtime_error("distinct Lua table keys convert to the same C++ map key");
+                }
             }
             return result;
         }

@@ -1151,6 +1151,30 @@ TEST_CASE("map error: non-table returned where map expected", "[map]")
     REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("expected table"));
 }
 
+TEST_CASE("map conversion rejects keys that collide after conversion", "[map]")
+{
+    Lua lua;
+    REQUIRE(std::get<0>(lua.run_script("function make(key) return {[1] = 10, [key] = 20} end")));
+
+    const auto check = [&](auto empty_map)
+    {
+        using Map = decltype(empty_map);
+        auto [ok, err, result] = lua.call<Map>("make", "1");
+        REQUIRE_FALSE(ok);
+        REQUIRE_THAT(err, Catch::Matchers::ContainsSubstring("same C++ map key"));
+        REQUIRE(result.empty());
+
+        auto [valid_ok, valid_err, valid] = lua.call<Map>("make", "2");
+        INFO(valid_err);
+        REQUIRE(valid_ok);
+        REQUIRE(valid.size() == 2);
+        REQUIRE(valid.at("1") == 10);
+        REQUIRE(valid.at("2") == 20);
+    };
+    check(std::map<std::string, int>{});
+    check(std::unordered_map<std::string, int>{});
+}
+
 // ============================================================
 // expose_method - struct methods
 // ============================================================

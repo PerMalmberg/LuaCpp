@@ -275,6 +275,10 @@ Integer conversions reject values outside the destination type's range.
 `call()` and Lua-invoked C++ bindings report a conversion error;
 `assign()` throws `std::runtime_error` and leaves the previous value unchanged.
 
+Reading a Lua table into `std::map` or `std::unordered_map` fails if distinct
+Lua keys convert to the same C++ key. For example, the integer `1` and the
+string `"1"` both become `"1"` when the destination key type is `std::string`.
+
 ## API
 
 ### run_script
